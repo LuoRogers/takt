@@ -15,6 +15,7 @@ username = "root"
 password = ""
 auto_reconnect = true
 reconnect_interval_secs = 3
+login_script = ""
 
 [transfer]
 sz_download_dir = "workspace/downloads"
@@ -74,6 +75,8 @@ pub struct ConnectionConfig {
     pub auto_reconnect: bool,
     #[serde(default = "default_reconnect_interval_secs")]
     pub reconnect_interval_secs: u64,
+    #[serde(default)]
+    pub login_script: String,
 }
 
 fn default_ip_prefix() -> String {
@@ -105,6 +108,7 @@ impl Default for ConnectionConfig {
             password: String::new(),
             auto_reconnect: default_auto_reconnect(),
             reconnect_interval_secs: default_reconnect_interval_secs(),
+            login_script: String::new(),
         }
     }
 }

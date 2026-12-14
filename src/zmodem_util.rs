@@ -198,6 +198,93 @@ pub fn compute_short_sha256(path: &Path) -> Result<String, String> {
     ))
 }
 
+pub(crate) async fn dispatch_zmodem(
+    w: &mut crate::ssh_transport::WorkerCtx,
+    conn: &mut crate::ssh_transport::ActiveConnection,
+    cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ssh_session::UiCmd>,
+    trigger: ZmodemTrigger,
+    initial_bytes: &[u8],
+) -> TransferOutcome {
+    let target = Some(conn.target.clone());
+    let username = Some(conn.username.clone());
+    let connected_epoch = w.connected_epoch;
+    let tx = w.snapshot_tx.clone();
+    let notice = w.last_notice.clone();
+    let throttle_ctx = w.throttle.ctx().clone();
+
+    let mut on_progress = move |progress: TransferProgress| {
+        if tx
+            .send(crate::ssh_session::SessionSnapshot {
+                state: crate::ssh_session::SessionState::Connected,
+                target: target.clone(),
+                username: username.clone(),
+                connected_epoch,
+                transfer: Some(progress),
+                transfer_notice: notice.clone(),
+            })
+            .is_ok()
+        {
+            throttle_ctx.request_repaint();
+        }
+    };
+
+    match trigger {
+        ZmodemTrigger::ReceiveSz => {
+            let dir = Path::new(w.transfer_cfg.sz_download_dir.trim());
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new("workspace/downloads")
+            } else {
+                dir
+            };
+            let (override_name, done_tx) = match w.pending_receive.take() {
+                Some((name, tx)) => (name, Some(tx)),
+                None => (None, None),
+            };
+            let outcome = crate::zmodem_bridge::run_zmodem_receive(
+                conn,
+                cmd_rx,
+                initial_bytes,
+                dir,
+                override_name,
+                &mut on_progress,
+            )
+            .await;
+            if let Some(tx) = done_tx
+                && tx
+                    .send(matches!(outcome, TransferOutcome::Completed(_)))
+                    .is_err()
+            {
+                eprintln!("sz_save waiter dropped before completion");
+            }
+            outcome
+        }
+        ZmodemTrigger::SendRz => {
+            let (forced, done_tx) = match w.forced_send_file.take() {
+                Some((path, tx)) => (Some(path), tx),
+                None => (None, None),
+            };
+            let cfg = w.transfer_cfg.clone();
+            let outcome = crate::zmodem_bridge::run_zmodem_send(
+                conn,
+                cmd_rx,
+                initial_bytes,
+                &cfg,
+                forced,
+                &mut on_progress,
+            )
+            .await;
+            if let Some(tx) = done_tx
+                && tx
+                    .send(matches!(outcome, TransferOutcome::Completed(_)))
+                    .is_err()
+            {
+                eprintln!("rz_file waiter dropped before completion");
+            }
+            outcome
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;

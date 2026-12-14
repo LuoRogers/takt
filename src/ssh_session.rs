@@ -1,23 +1,22 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi;
 use eframe::egui;
 use russh::ChannelMsg;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::TransferConfig;
+use crate::echo_buffer::EchoBuffer;
 use crate::ssh_transport::{
     ActiveConnection, ConnectOutcome, ReconnectWait, RepaintThrottle, WorkerCtx, arm_reconnect,
     close_connection, connect_interruptible, on_unexpected_drop, process_incoming_bytes,
     publish_disconnected, publish_error, publish_snapshot, resize_term, sniff_and_feed,
 };
-pub use crate::ssh_transport::{SharedTerm, TermEventProxy, TermSize, lock_term};
-use crate::zmodem_bridge::{
-    TransferOutcome, TransferProgress, run_zmodem_receive, run_zmodem_send,
-};
-use crate::zmodem_util::ZmodemTrigger;
+pub use crate::ssh_transport::{SessionBridge, SharedTerm, TermEventProxy, TermSize, lock_term};
+use crate::zmodem_bridge::{TransferOutcome, TransferProgress};
+use crate::zmodem_util::dispatch_zmodem;
 
 const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 
@@ -44,8 +43,14 @@ pub enum UiCmd {
         rows: u16,
     },
     UpdateTransferConfig(TransferConfig),
-    #[allow(dead_code)]
-    SendZmodemFile(PathBuf),
+    SendZmodemFile {
+        path: PathBuf,
+        done: Option<oneshot::Sender<bool>>,
+    },
+    ExpectZmodemReceive {
+        save_name: Option<String>,
+        done: oneshot::Sender<bool>,
+    },
     CancelTransfer,
     Shutdown,
 }
@@ -68,6 +73,7 @@ pub struct SessionSnapshot {
     pub state: SessionState,
     pub target: Option<String>,
     pub username: Option<String>,
+    pub connected_epoch: u64,
     pub transfer: Option<TransferProgress>,
     pub transfer_notice: Option<(u64, String)>,
 }
@@ -76,6 +82,7 @@ pub struct SshSessionHandle {
     cmd_tx: mpsc::UnboundedSender<UiCmd>,
     snapshot_rx: watch::Receiver<SessionSnapshot>,
     term: SharedTerm,
+    echo: Arc<EchoBuffer>,
 }
 
 impl SshSessionHandle {
@@ -101,12 +108,15 @@ impl SshSessionHandle {
             cmd_tx: cmd_tx.clone(),
         };
         let term = Arc::new(Mutex::new(Term::new(term_config, &size, proxy)));
+        let echo = Arc::new(EchoBuffer::new());
 
         let worker_term = Arc::clone(&term);
+        let worker_echo = Arc::clone(&echo);
         runtime.spawn(session_worker(
             cmd_rx,
             snapshot_tx,
             worker_term,
+            worker_echo,
             ctx,
             transfer_cfg,
         ));
@@ -115,6 +125,15 @@ impl SshSessionHandle {
             cmd_tx,
             snapshot_rx,
             term,
+            echo,
+        }
+    }
+
+    pub fn bridge(&self) -> SessionBridge {
+        SessionBridge {
+            cmd_tx: self.cmd_tx.clone(),
+            snapshot_rx: self.snapshot_rx.clone(),
+            echo: Arc::clone(&self.echo),
         }
     }
 
@@ -179,6 +198,7 @@ async fn session_worker(
     mut cmd_rx: mpsc::UnboundedReceiver<UiCmd>,
     snapshot_tx: watch::Sender<SessionSnapshot>,
     term: SharedTerm,
+    echo: Arc<EchoBuffer>,
     ctx: egui::Context,
     transfer_cfg: TransferConfig,
 ) {
@@ -186,9 +206,12 @@ async fn session_worker(
         snapshot_tx,
         throttle: RepaintThrottle::new(ctx),
         term,
+        echo,
         parser: ansi::Processor::new(),
         transfer_cfg,
         forced_send_file: None,
+        pending_receive: None,
+        connected_epoch: 0,
         notice_seq: 0,
         last_notice: None,
     };
@@ -250,7 +273,12 @@ async fn session_worker(
                             }
                         }
                         UiCmd::UpdateTransferConfig(cfg) => w.transfer_cfg = cfg,
-                        UiCmd::SendZmodemFile(path) => w.forced_send_file = Some(path),
+                        UiCmd::SendZmodemFile { path, done } => {
+                            w.forced_send_file = Some((path, done));
+                        }
+                        UiCmd::ExpectZmodemReceive { save_name, done } => {
+                            w.pending_receive = Some((save_name, done));
+                        }
                         UiCmd::CancelTransfer => {}
                         UiCmd::Disconnect => {
                             if let Some(old) = active.take() {
@@ -340,7 +368,12 @@ async fn session_worker(
                         }
                         UiCmd::Resize { cols, rows } => resize_term(&w.term, cols, rows, last_params.as_mut()),
                         UiCmd::UpdateTransferConfig(cfg) => w.transfer_cfg = cfg,
-                        UiCmd::SendZmodemFile(path) => w.forced_send_file = Some(path),
+                        UiCmd::SendZmodemFile { path, done } => {
+                            w.forced_send_file = Some((path, done));
+                        }
+                        UiCmd::ExpectZmodemReceive { save_name, done } => {
+                            w.pending_receive = Some((save_name, done));
+                        }
                         UiCmd::SendBytes(_) | UiCmd::CancelTransfer => {}
                         UiCmd::Shutdown => break,
                     }
@@ -361,7 +394,12 @@ async fn session_worker(
                     resize_term(&w.term, cols, rows, last_params.as_mut())
                 }
                 UiCmd::UpdateTransferConfig(cfg) => w.transfer_cfg = cfg,
-                UiCmd::SendZmodemFile(path) => w.forced_send_file = Some(path),
+                UiCmd::SendZmodemFile { path, done } => {
+                    w.forced_send_file = Some((path, done));
+                }
+                UiCmd::ExpectZmodemReceive { save_name, done } => {
+                    w.pending_receive = Some((save_name, done));
+                }
                 UiCmd::Disconnect => publish_disconnected(&mut w, last_params.as_ref()),
                 UiCmd::SendBytes(_) | UiCmd::CancelTransfer => {}
                 UiCmd::Shutdown => break,
@@ -374,52 +412,6 @@ async fn session_worker(
     }
 }
 
-async fn dispatch_zmodem(
-    w: &mut WorkerCtx,
-    conn: &mut ActiveConnection,
-    cmd_rx: &mut mpsc::UnboundedReceiver<UiCmd>,
-    trigger: ZmodemTrigger,
-    initial_bytes: &[u8],
-) -> TransferOutcome {
-    let target = Some(conn.target.clone());
-    let username = Some(conn.username.clone());
-    let tx = w.snapshot_tx.clone();
-    let notice = w.last_notice.clone();
-    let throttle_ctx = w.throttle.ctx().clone();
-
-    let mut on_progress = move |progress: TransferProgress| {
-        if tx
-            .send(SessionSnapshot {
-                state: SessionState::Connected,
-                target: target.clone(),
-                username: username.clone(),
-                transfer: Some(progress),
-                transfer_notice: notice.clone(),
-            })
-            .is_ok()
-        {
-            throttle_ctx.request_repaint();
-        }
-    };
-
-    match trigger {
-        ZmodemTrigger::ReceiveSz => {
-            let dir = Path::new(w.transfer_cfg.sz_download_dir.trim());
-            let dir = if dir.as_os_str().is_empty() {
-                Path::new("workspace/downloads")
-            } else {
-                dir
-            };
-            run_zmodem_receive(conn, cmd_rx, initial_bytes, dir, &mut on_progress).await
-        }
-        ZmodemTrigger::SendRz => {
-            let forced = w.forced_send_file.take();
-            let cfg = w.transfer_cfg.clone();
-            run_zmodem_send(conn, cmd_rx, initial_bytes, &cfg, forced, &mut on_progress).await
-        }
-    }
-}
-
 fn set_notice_and_publish(w: &mut WorkerCtx, conn: &ActiveConnection, msg: String) {
     w.notice_seq = w.notice_seq.saturating_add(1);
     w.last_notice = Some((w.notice_seq, msg));
@@ -429,6 +421,7 @@ fn set_notice_and_publish(w: &mut WorkerCtx, conn: &ActiveConnection, msg: Strin
             state: SessionState::Connected,
             target: Some(conn.target.clone()),
             username: Some(conn.username.clone()),
+            connected_epoch: w.connected_epoch,
             transfer: None,
             transfer_notice: w.last_notice.clone(),
         },
@@ -457,6 +450,7 @@ async fn attempt_connect(
             state,
             target: Some(target.clone()),
             username: Some(params.username.clone()),
+            connected_epoch: w.connected_epoch,
             transfer: None,
             transfer_notice: w.last_notice.clone(),
         },
@@ -466,18 +460,20 @@ async fn attempt_connect(
 
     let outcome = connect_interruptible(cmd_rx, &w.term, params).await;
     if let ConnectOutcome::Connected(conn) = outcome {
+        w.connected_epoch = w.connected_epoch.saturating_add(1);
         let banner = if reconnect_attempt.is_some() {
             format!("\r\n[takt] Reconnected {target}\r\n")
         } else {
             format!("\r\n[takt] Connected {target}\r\n")
         };
-        process_incoming_bytes(&w.term, &mut w.parser, banner.as_bytes());
+        process_incoming_bytes(&w.term, &w.echo, &mut w.parser, banner.as_bytes());
         publish_snapshot(
             w,
             SessionSnapshot {
                 state: SessionState::Connected,
                 target: Some(conn.target.clone()),
                 username: Some(conn.username.clone()),
+                connected_epoch: w.connected_epoch,
                 transfer: None,
                 transfer_notice: w.last_notice.clone(),
             },

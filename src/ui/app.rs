@@ -3,61 +3,21 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Frame, Key};
 
-use crate::commands::{Action, COMMANDS_FILE_NAME, CommandItem, save as save_commands};
+use crate::commands::{COMMANDS_FILE_NAME, CommandItem, save as save_commands};
 use crate::config::{
-    AppConfig, CONFIG_FILE_NAME, IP_HISTORY_CSV_PATH, TransferConfig, format_tab_label,
-    load_ip_history_csv, resolve_target, save as save_config,
+    AppConfig, CONFIG_FILE_NAME, IP_HISTORY_CSV_PATH, load_ip_history_csv, resolve_target,
+    save as save_config,
 };
-use crate::ssh_session::{ConnectParams, SessionState, SshSessionHandle};
+use crate::ssh_session::ConnectParams;
 use crate::ui::cmd_panel::{CmdPanelAction, CmdPanelState, show_cmd_panel};
+use crate::ui::session_actions::{DispatchResult, TabSession, dispatch_command, poll_all_tabs};
 use crate::ui::settings_popover::FirmwareLockWatcher;
 use crate::ui::status_bar::{StatusBarAction, show_status_bar};
-use crate::ui::terminal::{BG_CANVAS, TerminalView};
+use crate::ui::terminal::BG_CANVAS;
 pub use crate::ui::top_bar::{BG_BAR, BG_HOVER};
 use crate::ui::top_bar::{ConfigDraft, TabVisual, TopBarAction, show_top_bar};
 
 const TOAST_DURATION: Duration = Duration::from_millis(1500);
-const INITIAL_COLS: u16 = 100;
-const INITIAL_ROWS: u16 = 30;
-
-struct TabSession {
-    session: SshSessionHandle,
-    terminal: TerminalView,
-    host: Option<String>,
-    last_notice_seq: u64,
-}
-
-impl TabSession {
-    fn new(
-        runtime: &tokio::runtime::Handle,
-        ctx: egui::Context,
-        transfer_cfg: TransferConfig,
-    ) -> Self {
-        Self {
-            session: SshSessionHandle::spawn(
-                runtime,
-                ctx,
-                INITIAL_COLS,
-                INITIAL_ROWS,
-                transfer_cfg,
-            ),
-            terminal: TerminalView::new(INITIAL_COLS, INITIAL_ROWS),
-            host: None,
-            last_notice_seq: 0,
-        }
-    }
-
-    fn is_idle(&self) -> bool {
-        self.host.is_none() && matches!(self.session.snapshot().state, SessionState::Disconnected)
-    }
-
-    fn label(&self, ip_prefix: &str) -> String {
-        match &self.host {
-            Some(host) => format_tab_label(host, ip_prefix),
-            None => "New".to_string(),
-        }
-    }
-}
 
 pub struct TaktApp {
     runtime: tokio::runtime::Handle,
@@ -138,6 +98,17 @@ impl TaktApp {
         }
     }
 
+    fn reload_csv_history(&mut self) {
+        match load_ip_history_csv(Path::new(IP_HISTORY_CSV_PATH)) {
+            Ok(csv_list) => {
+                for entry in csv_list.into_iter().rev() {
+                    self.push_history(entry);
+                }
+            }
+            Err(err) => self.local_error = Some(err),
+        }
+    }
+
     fn connect_target(&mut self, ctx: &egui::Context, raw_input: &str) {
         let resolved = match resolve_target(
             raw_input,
@@ -190,52 +161,6 @@ impl TaktApp {
         }
     }
 
-    fn execute_command(&mut self, ctx: &egui::Context, idx: usize) {
-        let Some(item) = self.commands.get(idx).cloned() else {
-            return;
-        };
-
-        match item.action {
-            Action::Send { text, enter } => {
-                let mut payload = text.into_bytes();
-                if enter {
-                    payload.push(b'\r');
-                }
-                if self.cmd_panel.broadcast {
-                    let mut sent_count = 0usize;
-                    let mut first_err: Option<String> = None;
-                    for tab in &self.tabs {
-                        if matches!(tab.session.snapshot().state, SessionState::Connected) {
-                            match tab.session.send_bytes(payload.clone()) {
-                                Ok(()) => sent_count += 1,
-                                Err(err) if first_err.is_none() => first_err = Some(err),
-                                Err(_) => {}
-                            }
-                        }
-                    }
-                    if let Some(err) = first_err {
-                        self.local_error = Some(err);
-                    } else if sent_count == 0 {
-                        self.show_toast(ctx, "No connected sessions");
-                    } else {
-                        self.local_error = None;
-                        self.show_toast(ctx, format!("Broadcast ({sent_count})"));
-                    }
-                } else {
-                    match self.tabs[self.active_tab].session.send_bytes(payload) {
-                        Ok(()) => self.local_error = None,
-                        Err(err) => self.local_error = Some(err),
-                    }
-                }
-                self.focus_terminal_next = true;
-            }
-            Action::Lua { .. } => {
-                self.show_toast(ctx, "Lua engine not enabled yet");
-                self.focus_terminal_next = true;
-            }
-        }
-    }
-
     fn persist_commands(&mut self, ctx: &egui::Context, toast_msg: &str) {
         match save_commands(Path::new(COMMANDS_FILE_NAME), &self.commands) {
             Ok(()) => {
@@ -257,7 +182,10 @@ impl TaktApp {
         if idx >= self.tabs.len() {
             return;
         }
-        let removed = self.tabs.remove(idx);
+        let mut removed = self.tabs.remove(idx);
+        if let Some(lua) = removed.lua_run.take() {
+            lua.stop();
+        }
         removed.session.shutdown();
 
         if self.tabs.is_empty() {
@@ -327,6 +255,23 @@ impl eframe::App for TaktApp {
             self.local_error = Some(err);
         }
         self.handle_global_shortcuts(&ctx);
+
+        let polled = poll_all_tabs(
+            &mut self.tabs,
+            self.active_tab,
+            &self.runtime,
+            &ctx,
+            &self.config,
+        );
+        if polled.history_dirty {
+            self.reload_csv_history();
+        }
+        if let Some(msg) = polled.toast {
+            self.show_toast(&ctx, msg);
+        }
+        if let Some(err) = polled.error {
+            self.local_error = Some(err);
+        }
 
         if let Some((_, since)) = &self.toast {
             let elapsed = since.elapsed();
@@ -404,16 +349,16 @@ impl eframe::App for TaktApp {
             }
         }
 
-        let snapshot = self.tabs[self.active_tab].session.snapshot();
-        if let Some((seq, msg)) = &snapshot.transfer_notice
-            && *seq > self.tabs[self.active_tab].last_notice_seq
-        {
-            self.tabs[self.active_tab].last_notice_seq = *seq;
-            self.show_toast(&ctx, msg.clone());
-        }
-
-        let has_target = self.tabs[self.active_tab].host.is_some();
+        let active = &self.tabs[self.active_tab];
+        let snapshot = active.session.snapshot();
+        let has_target = active.host.is_some();
+        let lua_state = active.lua_run.as_ref().and_then(|r| r.ui_state());
+        let pending_confirm = active
+            .lua_run
+            .as_ref()
+            .and_then(|r| r.pending_confirm_message());
         let toast_str = self.toast.as_ref().map(|(m, _)| m.as_str());
+
         match show_status_bar(
             ui,
             &snapshot,
@@ -421,6 +366,8 @@ impl eframe::App for TaktApp {
             self.zen_mode,
             self.cmd_panel.broadcast,
             self.firmware_lock.info(),
+            lua_state.as_ref(),
+            pending_confirm.as_deref(),
             self.hover_preview.as_deref(),
             self.local_error.as_deref(),
             toast_str,
@@ -440,18 +387,57 @@ impl eframe::App for TaktApp {
                     self.local_error = Some(err);
                 }
             }
-            StatusBarAction::StopTransfer => {
-                if let Err(err) = self.tabs[self.active_tab].session.cancel_transfer() {
+            StatusBarAction::StopActive => {
+                if let Err(err) = self.tabs[self.active_tab].stop_active() {
                     self.local_error = Some(err);
+                }
+            }
+            StatusBarAction::ConfirmYes => {
+                if let Some(lua) = &self.tabs[self.active_tab].lua_run {
+                    lua.answer_confirm(true);
+                }
+            }
+            StatusBarAction::ConfirmNo => {
+                if let Some(lua) = &self.tabs[self.active_tab].lua_run {
+                    lua.answer_confirm(false);
                 }
             }
         }
 
+        let running_lua_path = self.tabs[self.active_tab]
+            .lua_run
+            .as_ref()
+            .map(|r| r.script_path().clone());
         let new_hover_preview = if !self.zen_mode && self.cmd_panel.open {
-            let cmd_out = show_cmd_panel(ui, &self.commands, &mut self.cmd_panel);
+            let cmd_out = show_cmd_panel(
+                ui,
+                &self.commands,
+                &mut self.cmd_panel,
+                running_lua_path.as_deref(),
+            );
             match cmd_out.action {
                 CmdPanelAction::None => {}
-                CmdPanelAction::Execute(idx) => self.execute_command(&ctx, idx),
+                CmdPanelAction::Execute(idx) => {
+                    if let Some(item) = self.commands.get(idx).cloned() {
+                        match dispatch_command(
+                            &mut self.tabs,
+                            self.active_tab,
+                            &item,
+                            self.cmd_panel.broadcast,
+                            &self.runtime,
+                            &ctx,
+                            &self.config,
+                        ) {
+                            DispatchResult::Ok => self.local_error = None,
+                            DispatchResult::Toast(m) => {
+                                self.local_error = None;
+                                self.show_toast(&ctx, m);
+                            }
+                            DispatchResult::Error(err) => self.local_error = Some(err),
+                        }
+                        self.focus_terminal_next = true;
+                    }
+                }
                 CmdPanelAction::TogglePin(idx) => {
                     if let Some(item) = self.commands.get_mut(idx) {
                         item.pinned = !item.pinned;

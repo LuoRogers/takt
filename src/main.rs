@@ -2,6 +2,9 @@
 
 mod commands;
 mod config;
+mod echo_buffer;
+mod lua_api;
+mod lua_runner;
 mod ssh_session;
 mod ssh_transport;
 mod ui;

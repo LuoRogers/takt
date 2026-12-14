@@ -16,6 +16,13 @@ zmodem2 = "0.7"
 rfd = "0.18"
 chrono = "0.4"
 sha2 = "0.11"
+mlua = { version = "0.12", features = ["lua54", "vendored", "async", "send"] }
+regex = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

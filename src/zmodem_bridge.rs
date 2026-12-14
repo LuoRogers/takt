@@ -21,6 +21,7 @@ pub(crate) async fn run_zmodem_receive(
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCmd>,
     initial_bytes: &[u8],
     download_dir: &Path,
+    mut override_name: Option<String>,
     mut on_progress: impl FnMut(TransferProgress),
 ) -> TransferOutcome {
     if let Err(err) = fs::create_dir_all(download_dir) {
@@ -79,7 +80,12 @@ pub(crate) async fn run_zmodem_receive(
                 );
             }
             Action::Event(Event::FileStarted(info)) => {
-                let clean = sanitize_filename(info.name);
+                let clean = match override_name.take() {
+                    Some(custom) if !custom.trim().is_empty() => {
+                        sanitize_filename(custom.as_bytes())
+                    }
+                    _ => sanitize_filename(info.name),
+                };
                 let target_path = resolve_unique_path(download_dir, &clean, Local::now());
                 let saved_name = target_path
                     .file_name()

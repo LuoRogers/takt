@@ -1,6 +1,7 @@
 pub mod app;
 pub mod cmd_editor;
 pub mod cmd_panel;
+pub mod session_actions;
 pub mod settings_popover;
 pub mod status_bar;
 pub mod term_codec;

@@ -81,6 +81,7 @@ impl FirmwareLockWatcher {
 enum PickerTarget {
     DownloadDir,
     BatchFirmware,
+    LoginScript,
 }
 
 pub struct ConfigDraft {
@@ -90,6 +91,7 @@ pub struct ConfigDraft {
     pub password: String,
     pub auto_reconnect: bool,
     pub interval_text: String,
+    pub login_script: String,
     pub sz_download_dir: String,
     pub batch_firmware: String,
     pub batch_lock_enabled: bool,
@@ -106,6 +108,7 @@ impl ConfigDraft {
             password: cfg.connection.password.clone(),
             auto_reconnect: cfg.connection.auto_reconnect,
             interval_text: cfg.connection.reconnect_interval_secs.to_string(),
+            login_script: cfg.connection.login_script.clone(),
             sz_download_dir: cfg.transfer.sz_download_dir.clone(),
             batch_firmware: cfg.transfer.batch_firmware.clone(),
             batch_lock_enabled: cfg.transfer.batch_lock_enabled,
@@ -124,6 +127,7 @@ impl ConfigDraft {
                 match target {
                     PickerTarget::DownloadDir => self.sz_download_dir = text,
                     PickerTarget::BatchFirmware => self.batch_firmware = text,
+                    PickerTarget::LoginScript => self.login_script = text,
                 }
                 self.picker_rx = None;
             }
@@ -145,9 +149,9 @@ impl ConfigDraft {
         });
     }
 
-    fn spawn_file_picker(&mut self, ctx: egui::Context) {
+    fn spawn_file_picker(&mut self, target: PickerTarget, ctx: egui::Context) {
         let (tx, rx) = mpsc::channel();
-        self.picker_rx = Some((PickerTarget::BatchFirmware, rx));
+        self.picker_rx = Some((target, rx));
         std::thread::spawn(move || {
             let picked = rfd::FileDialog::new().pick_file();
             if tx.send(picked).is_ok() {
@@ -183,6 +187,7 @@ impl ConfigDraft {
                 password: self.password.clone(),
                 auto_reconnect: self.auto_reconnect,
                 reconnect_interval_secs,
+                login_script: self.login_script.trim().to_string(),
             },
             transfer: TransferConfig {
                 sz_download_dir,
@@ -226,13 +231,16 @@ pub fn show_settings_popover(
                     config_field(ui, "Pass", &mut draft.password, true);
                     config_field(ui, "Retry(s)", &mut draft.interval_text, false);
                     ui.add(Checkbox::new(&mut draft.auto_reconnect, "Auto reconnect"));
+                    if path_field(ui, "Login Lua", &mut draft.login_script) {
+                        draft.spawn_file_picker(PickerTarget::LoginScript, ctx.clone());
+                    }
 
                     ui.add_space(2.0);
                     if path_field(ui, "sz Dir", &mut draft.sz_download_dir) {
                         draft.spawn_dir_picker(ctx.clone());
                     }
                     if path_field(ui, "Firmware", &mut draft.batch_firmware) {
-                        draft.spawn_file_picker(ctx.clone());
+                        draft.spawn_file_picker(PickerTarget::BatchFirmware, ctx.clone());
                     }
                     ui.add(Checkbox::new(
                         &mut draft.batch_lock_enabled,

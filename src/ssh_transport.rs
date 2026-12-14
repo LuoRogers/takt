@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -8,12 +9,68 @@ use alacritty_terminal::vte::ansi;
 use eframe::egui;
 use russh::Channel;
 use russh::client;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::TransferConfig;
+use crate::echo_buffer::EchoBuffer;
 use crate::ssh_session::{ConnectParams, SessionSnapshot, SessionState, UiCmd};
-use crate::zmodem_util::ZmodemTrigger;
-use crate::zmodem_util::detect_zmodem_trigger;
+use crate::zmodem_util::{ZmodemTrigger, detect_zmodem_trigger};
+
+#[derive(Clone)]
+pub struct SessionBridge {
+    pub(crate) cmd_tx: mpsc::UnboundedSender<UiCmd>,
+    pub(crate) snapshot_rx: watch::Receiver<SessionSnapshot>,
+    pub(crate) echo: Arc<EchoBuffer>,
+}
+
+impl SessionBridge {
+    pub fn echo(&self) -> Arc<EchoBuffer> {
+        Arc::clone(&self.echo)
+    }
+
+    pub fn snapshot(&self) -> SessionSnapshot {
+        self.snapshot_rx.borrow().clone()
+    }
+
+    pub fn subscribe_snapshot(&self) -> watch::Receiver<SessionSnapshot> {
+        self.snapshot_rx.clone()
+    }
+
+    pub fn send_bytes(&self, data: Vec<u8>) -> Result<(), String> {
+        self.cmd_tx
+            .send(UiCmd::SendBytes(data))
+            .map_err(|err| format!("session worker unavailable: {err}"))
+    }
+
+    pub fn send_zmodem_file(
+        &self,
+        path: PathBuf,
+        done: oneshot::Sender<bool>,
+    ) -> Result<(), String> {
+        self.cmd_tx
+            .send(UiCmd::SendZmodemFile {
+                path,
+                done: Some(done),
+            })
+            .map_err(|err| format!("session worker unavailable: {err}"))
+    }
+
+    pub fn expect_zmodem_receive(
+        &self,
+        save_name: Option<String>,
+        done: oneshot::Sender<bool>,
+    ) -> Result<(), String> {
+        self.cmd_tx
+            .send(UiCmd::ExpectZmodemReceive { save_name, done })
+            .map_err(|err| format!("session worker unavailable: {err}"))
+    }
+
+    pub fn cancel_transfer(&self) -> Result<(), String> {
+        self.cmd_tx
+            .send(UiCmd::CancelTransfer)
+            .map_err(|err| format!("session worker unavailable: {err}"))
+    }
+}
 
 const SNIFF_TAIL_MAX: usize = 16;
 
@@ -21,9 +78,12 @@ pub(crate) struct WorkerCtx {
     pub snapshot_tx: watch::Sender<SessionSnapshot>,
     pub throttle: RepaintThrottle,
     pub term: SharedTerm,
+    pub echo: Arc<EchoBuffer>,
     pub parser: ansi::Processor,
     pub transfer_cfg: TransferConfig,
-    pub forced_send_file: Option<std::path::PathBuf>,
+    pub forced_send_file: Option<(std::path::PathBuf, Option<oneshot::Sender<bool>>)>,
+    pub pending_receive: Option<(Option<String>, oneshot::Sender<bool>)>,
+    pub connected_epoch: u64,
     pub notice_seq: u64,
     pub last_notice: Option<(u64, String)>,
 }
@@ -45,13 +105,13 @@ pub(crate) fn sniff_and_feed(
     if let Some((trigger, start)) = detect_zmodem_trigger(&combined) {
         if start > tail.len() {
             let prefix_len = start - tail.len();
-            process_incoming_bytes(&w.term, &mut w.parser, &chunk[..prefix_len]);
+            process_incoming_bytes(&w.term, &w.echo, &mut w.parser, &chunk[..prefix_len]);
             w.throttle.notify();
         }
         return Some((trigger, combined[start..].to_vec()));
     }
 
-    process_incoming_bytes(&w.term, &mut w.parser, chunk);
+    process_incoming_bytes(&w.term, &w.echo, &mut w.parser, chunk);
     w.throttle.notify();
 
     let keep_from = combined.len().saturating_sub(SNIFF_TAIL_MAX);
@@ -62,9 +122,11 @@ pub(crate) fn sniff_and_feed(
 
 pub(crate) fn process_incoming_bytes(
     term: &SharedTerm,
+    echo: &EchoBuffer,
     parser: &mut ansi::Processor,
     bytes: &[u8],
 ) {
+    echo.push_bytes(bytes);
     let mut guard = lock_term(term);
     parser.advance(&mut *guard, bytes);
 }
@@ -84,6 +146,7 @@ pub(crate) fn publish_disconnected(w: &mut WorkerCtx, params: Option<&ConnectPar
             state: SessionState::Disconnected,
             target: params.map(|p| format!("{}:{}", p.host, p.port)),
             username: params.map(|p| p.username.clone()),
+            connected_epoch: w.connected_epoch,
             transfer: None,
             transfer_notice: w.last_notice.clone(),
         },
@@ -97,6 +160,7 @@ pub(crate) fn publish_error(w: &mut WorkerCtx, msg: String, params: Option<&Conn
             state: SessionState::Error(msg),
             target: params.map(|p| format!("{}:{}", p.host, p.port)),
             username: params.map(|p| p.username.clone()),
+            connected_epoch: w.connected_epoch,
             transfer: None,
             transfer_notice: w.last_notice.clone(),
         },
@@ -136,6 +200,7 @@ pub(crate) fn arm_reconnect(
             state: SessionState::Reconnecting { attempt, reason },
             target: Some(format!("{}:{}", params.host, params.port)),
             username: Some(params.username.clone()),
+            connected_epoch: w.connected_epoch,
             transfer: None,
             transfer_notice: w.last_notice.clone(),
         },
@@ -295,7 +360,8 @@ pub(crate) async fn connect_interruptible(
                         UiCmd::ReconnectNow
                         | UiCmd::SendBytes(_)
                         | UiCmd::UpdateTransferConfig(_)
-                        | UiCmd::SendZmodemFile(_)
+                        | UiCmd::SendZmodemFile { .. }
+                        | UiCmd::ExpectZmodemReceive { .. }
                         | UiCmd::CancelTransfer,
                     ) => {}
                 }

@@ -4,6 +4,7 @@ use eframe::egui::{
 };
 
 use crate::config::FirmwareLockInfo;
+use crate::lua_runner::LuaUiState;
 use crate::ssh_session::{SessionSnapshot, SessionState};
 use crate::ui::top_bar::{
     BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
@@ -19,7 +20,9 @@ pub enum StatusBarAction {
     None,
     Reconnect,
     Disconnect,
-    StopTransfer,
+    StopActive,
+    ConfirmYes,
+    ConfirmNo,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -30,6 +33,8 @@ pub fn show_status_bar(
     zen_mode: bool,
     broadcast: bool,
     firmware_lock: Option<&FirmwareLockInfo>,
+    lua_state: Option<&LuaUiState>,
+    pending_confirm: Option<&str>,
     hover_preview: Option<&str>,
     local_error: Option<&str>,
     toast: Option<&str>,
@@ -49,6 +54,14 @@ pub fn show_status_bar(
         .frame(frame)
         .show_separator_line(false)
         .show(ui, |ui| {
+            if let Some(msg) = pending_confirm {
+                action = show_confirm_bar(ui, msg);
+                return;
+            }
+            if let Some(lua) = lua_state {
+                action = show_lua_bar(ui, lua, snapshot.transfer.as_ref());
+                return;
+            }
             if let Some(xfer) = &snapshot.transfer {
                 action = show_transfer_bar(ui, xfer);
                 return;
@@ -152,6 +165,77 @@ pub fn show_status_bar(
     action
 }
 
+fn show_confirm_bar(ui: &mut egui::Ui, message: &str) -> StatusBarAction {
+    let mut action = StatusBarAction::None;
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(2.0, 12.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(bar_rect, CornerRadius::same(1), COLOR_CONNECTING);
+        ui.label(RichText::new(message).color(TEXT_PRIMARY).size(12.0));
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let cancel_btn = Button::new(RichText::new("Cancel").color(COLOR_ERROR).size(11.5))
+                .fill(BG_HOVER)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(3));
+            if ui.add(cancel_btn).clicked() {
+                action = StatusBarAction::ConfirmNo;
+            }
+            let ok_btn = Button::new(
+                RichText::new("Confirm")
+                    .color(COLOR_ONLINE)
+                    .size(11.5)
+                    .strong(),
+            )
+            .fill(BG_HOVER)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(3));
+            if ui.add(ok_btn).clicked() {
+                action = StatusBarAction::ConfirmYes;
+            }
+        });
+    });
+    action
+}
+
+fn show_lua_bar(
+    ui: &mut egui::Ui,
+    lua: &LuaUiState,
+    xfer: Option<&TransferProgress>,
+) -> StatusBarAction {
+    if let Some(progress) = xfer {
+        paint_top_progress_line(ui, progress);
+    }
+    let mut action = StatusBarAction::None;
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(
+            RichText::new(format!("Lua · {}", lua.script_name))
+                .color(COLOR_CYAN)
+                .monospace()
+                .size(12.0),
+        );
+        if let Some(progress) = xfer {
+            ui.label(
+                RichText::new(format_xfer_summary(progress))
+                    .color(TEXT_MUTED)
+                    .monospace()
+                    .size(11.5),
+            );
+        } else {
+            ui.label(RichText::new(&lua.status).color(TEXT_MUTED).size(11.5));
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if stop_button(ui).clicked() {
+                action = StatusBarAction::StopActive;
+            }
+        });
+    });
+    action
+}
+
 fn show_locked_badge(ui: &mut egui::Ui, lock: &FirmwareLockInfo) {
     ui.add_space(6.0);
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(2.0, 12.0), egui::Sense::hover());
@@ -166,9 +250,40 @@ fn show_locked_badge(ui: &mut egui::Ui, lock: &FirmwareLockInfo) {
 }
 
 fn show_transfer_bar(ui: &mut egui::Ui, xfer: &TransferProgress) -> StatusBarAction {
+    paint_top_progress_line(ui, xfer);
     let mut action = StatusBarAction::None;
-    let bar_rect = ui.max_rect();
+    let arrow = match xfer.direction {
+        TransferDirection::Send => "↑",
+        TransferDirection::Receive => "↓",
+    };
 
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(
+            RichText::new(format!("{arrow} {}", xfer.filename))
+                .color(COLOR_CYAN)
+                .monospace()
+                .size(12.0),
+        );
+        ui.label(
+            RichText::new(format_xfer_summary(xfer))
+                .color(TEXT_MUTED)
+                .monospace()
+                .size(11.5),
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if stop_button(ui).clicked() {
+                action = StatusBarAction::StopActive;
+            }
+        });
+    });
+
+    action
+}
+
+fn paint_top_progress_line(ui: &egui::Ui, xfer: &TransferProgress) {
+    let bar_rect = ui.max_rect();
     let ratio = if xfer.total_bytes > 0 {
         (xfer.transferred_bytes as f64 / xfer.total_bytes as f64).clamp(0.0, 1.0) as f32
     } else {
@@ -183,52 +298,30 @@ fn show_transfer_bar(ui: &mut egui::Ui, xfer: &TransferProgress) -> StatusBarAct
         ),
     );
     ui.painter().rect_filled(progress_rect, 0.0, COLOR_CYAN);
+}
 
-    let arrow = match xfer.direction {
-        TransferDirection::Send => "↑",
-        TransferDirection::Receive => "↓",
-    };
+fn format_xfer_summary(xfer: &TransferProgress) -> String {
     let done_mb = xfer.transferred_bytes as f64 / (1024.0 * 1024.0);
-    let total_mb = xfer.total_bytes as f64 / (1024.0 * 1024.0);
     let speed_mb = xfer.speed_bps / (1024.0 * 1024.0);
-    let pct = (ratio * 100.0).round() as u32;
+    if xfer.total_bytes > 0 {
+        let total_mb = xfer.total_bytes as f64 / (1024.0 * 1024.0);
+        let pct = ((xfer.transferred_bytes as f64 / xfer.total_bytes as f64).clamp(0.0, 1.0)
+            * 100.0)
+            .round() as u32;
+        format!("{done_mb:.2} / {total_mb:.2} MB · {pct}% · {speed_mb:.2} MB/s")
+    } else {
+        format!("{done_mb:.2} MB · {speed_mb:.2} MB/s")
+    }
+}
 
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-
-        ui.label(
-            RichText::new(format!("{arrow} {}", xfer.filename))
-                .color(COLOR_CYAN)
-                .monospace()
-                .size(12.0),
-        );
-
-        let metrics = if xfer.total_bytes > 0 {
-            format!("{done_mb:.2} / {total_mb:.2} MB · {pct}% · {speed_mb:.2} MB/s")
-        } else {
-            format!("{done_mb:.2} MB · {speed_mb:.2} MB/s")
-        };
-        ui.label(
-            RichText::new(metrics)
-                .color(TEXT_MUTED)
-                .monospace()
-                .size(11.5),
-        );
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let stop_btn =
-                Button::new(RichText::new("STOP").color(COLOR_ERROR).size(11.5).strong())
-                    .fill(BG_HOVER)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(3))
-                    .min_size(Vec2::new(42.0, 18.0));
-            if ui.add(stop_btn).clicked() {
-                action = StatusBarAction::StopTransfer;
-            }
-        });
-    });
-
-    action
+fn stop_button(ui: &mut egui::Ui) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new("STOP").color(COLOR_ERROR).size(11.5).strong())
+            .fill(BG_HOVER)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(3))
+            .min_size(Vec2::new(42.0, 18.0)),
+    )
 }
 
 fn format_status_left(

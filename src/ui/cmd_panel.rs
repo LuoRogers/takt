@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea,
     Sense, Stroke, TextEdit, Vec2,
@@ -56,6 +58,7 @@ pub fn show_cmd_panel(
     ui: &mut egui::Ui,
     commands: &[CommandItem],
     state: &mut CmdPanelState,
+    running_lua: Option<&Path>,
 ) -> CmdPanelOutput {
     let mut output = CmdPanelOutput {
         action: CmdPanelAction::None,
@@ -117,8 +120,9 @@ pub fn show_cmd_panel(
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for (vis_idx, (orig_idx, item)) in filtered.iter().enumerate() {
                         let selected = vis_idx == state.selected_idx && !state.search.is_empty();
+                        let is_running = matches!(&item.action, Action::Lua { script } if running_lua == Some(script.as_path()));
                         let (row_action, hovered) =
-                            show_command_row(ui, *orig_idx, item, selected, state);
+                            show_command_row(ui, *orig_idx, item, selected, is_running, state);
                         if hovered {
                             output.hover_preview = Some(item.preview_text());
                         }
@@ -279,13 +283,14 @@ fn show_command_row(
     orig_idx: usize,
     item: &CommandItem,
     kb_selected: bool,
+    is_running: bool,
     state: &mut CmdPanelState,
 ) -> (CmdPanelAction, bool) {
     let avail_w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, ROW_HEIGHT), Sense::click());
     let hovered = resp.hovered();
 
-    if hovered || kb_selected {
+    if hovered || kb_selected || is_running {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(4), BG_HOVER);
     }
@@ -326,9 +331,10 @@ fn show_command_row(
         Action::Send { enter: false, .. } => TEXT_MUTED,
     };
     let (dot_rect, _) = child_ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+    let dot_radius = if is_running { 3.5 } else { 2.8 };
     child_ui
         .painter()
-        .circle_filled(dot_rect.center(), 2.8, dot_color);
+        .circle_filled(dot_rect.center(), dot_radius, dot_color);
 
     let name_color = if hovered || kb_selected {
         TEXT_PRIMARY
