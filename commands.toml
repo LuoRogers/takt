@@ -1,0 +1,53 @@
+[[commands]]
+id = "cmd_001"
+group = "Diag"
+name = "ECU Version"
+pinned = false
+
+[commands.action]
+type = "send"
+text = "cat /etc/version"
+enter = true
+
+[[commands]]
+id = "cmd_002"
+group = "Diag"
+name = "Tail Vehicle Log"
+pinned = false
+
+[commands.action]
+type = "send"
+text = "tail -f /var/log/vehicle.log"
+enter = true
+
+[[commands]]
+id = "cmd_003"
+group = "Net"
+name = "Show eth0 IP"
+pinned = false
+
+[commands.action]
+type = "send"
+text = "ip -4 -o addr show eth0"
+enter = true
+
+[[commands]]
+id = "cmd_004"
+group = "Net"
+name = "tcpdump eth0 port ..."
+pinned = false
+
+[commands.action]
+type = "send"
+text = "tcpdump -i eth0 port "
+enter = false
+
+[[commands]]
+id = "cmd_005"
+group = "Flash"
+name = "Batch Flash ECU"
+pinned = false
+
+[commands.action]
+type = "lua"
+script = "scripts/batch_flash.lua"

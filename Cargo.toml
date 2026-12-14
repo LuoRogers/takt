@@ -1,0 +1,21 @@
+[package]
+name = "takt"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.35"
+alacritty_terminal = "0.26"
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption", "hash-sha1"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+arboard = "3"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+raw-window-handle = "0.6"
+zmodem2 = "0.7"
+rfd = "0.18"
+chrono = "0.4"
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }

@@ -1,0 +1,200 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod config;
+mod ssh_session;
+mod ssh_transport;
+mod ui;
+mod zmodem_bridge;
+mod zmodem_util;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
+
+use crate::commands::{COMMANDS_FILE_NAME, load_or_init as load_or_init_commands};
+use crate::config::{AppConfig, CONFIG_FILE_NAME, load_or_init};
+use crate::ui::app::{BG_BAR, BG_HOVER, TaktApp};
+use crate::ui::terminal::BG_CANVAS;
+
+fn main() -> eframe::Result {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to initialize tokio runtime");
+
+    let (config, mut startup_error) = match load_or_init(Path::new(CONFIG_FILE_NAME)) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => (AppConfig::default(), Some(err)),
+    };
+
+    let commands = match load_or_init_commands(Path::new(COMMANDS_FILE_NAME)) {
+        Ok(list) => list,
+        Err(err) => {
+            if startup_error.is_none() {
+                startup_error = Some(err);
+            }
+            Vec::new()
+        }
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Takt")
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([640.0, 400.0]),
+        ..Default::default()
+    };
+
+    let rt_handle = runtime.handle().clone();
+    eframe::run_native(
+        "Takt",
+        options,
+        Box::new(move |cc| {
+            apply_win11_dark_titlebar(cc);
+            configure_fonts(&cc.egui_ctx);
+            configure_theme(&cc.egui_ctx);
+            Ok(Box::new(TaktApp::new(
+                rt_handle,
+                cc.egui_ctx.clone(),
+                config,
+                commands,
+                startup_error,
+            )))
+        }),
+    )
+}
+
+fn configure_theme(ctx: &egui::Context) {
+    let mut visuals = Visuals::dark();
+    visuals.window_fill = BG_CANVAS;
+    visuals.panel_fill = BG_BAR;
+    visuals.extreme_bg_color = BG_CANVAS;
+    visuals.faint_bg_color = BG_BAR;
+    visuals.code_bg_color = BG_CANVAS;
+
+    visuals.widgets.noninteractive.bg_fill = BG_BAR;
+    visuals.widgets.noninteractive.weak_bg_fill = BG_BAR;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
+
+    visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+
+    visuals.widgets.hovered.bg_fill = BG_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+
+    visuals.widgets.active.bg_fill = BG_HOVER;
+    visuals.widgets.active.weak_bg_fill = BG_HOVER;
+    visuals.widgets.active.bg_stroke = Stroke::NONE;
+
+    visuals.selection.bg_fill = BG_HOVER;
+    visuals.selection.stroke = Stroke::NONE;
+    visuals.window_stroke = Stroke::NONE;
+
+    ctx.set_visuals(visuals);
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    if let Some((name, bytes)) = load_first_existing_font(&mono_font_candidates()) {
+        fonts
+            .font_data
+            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, name);
+    }
+
+    if let Some((name, bytes)) = load_first_existing_font(&cjk_font_candidates()) {
+        fonts
+            .font_data
+            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, name.clone());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(name);
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn mono_font_candidates() -> Vec<(&'static str, PathBuf)> {
+    let mut list = Vec::new();
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let user_fonts = PathBuf::from(local_app_data).join("Microsoft/Windows/Fonts");
+        list.push((
+            "jetbrains_mono_user",
+            user_fonts.join("JetBrainsMono-Regular.ttf"),
+        ));
+        list.push(("cascadia_mono_user", user_fonts.join("CascadiaMono.ttf")));
+    }
+    let sys_fonts = PathBuf::from(r"C:\Windows\Fonts");
+    list.push((
+        "jetbrains_mono",
+        sys_fonts.join("JetBrainsMono-Regular.ttf"),
+    ));
+    list.push(("cascadia_mono", sys_fonts.join("CascadiaMono.ttf")));
+    list.push(("consolas", sys_fonts.join("consola.ttf")));
+    list
+}
+
+fn cjk_font_candidates() -> Vec<(&'static str, PathBuf)> {
+    let sys_fonts = PathBuf::from(r"C:\Windows\Fonts");
+    vec![("ms_yahei_ui", sys_fonts.join("msyh.ttc"))]
+}
+
+fn load_first_existing_font(candidates: &[(&str, PathBuf)]) -> Option<(String, Vec<u8>)> {
+    for (name, path) in candidates {
+        if path.exists() {
+            match fs::read(path) {
+                Ok(bytes) => return Some(((*name).to_string(), bytes)),
+                Err(err) => eprintln!("failed to read font {}: {err}", path.display()),
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn apply_win11_dark_titlebar(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
+    let enabled: i32 = 1;
+    // SAFETY: `hwnd` is a valid top-level Win32 window handle obtained from eframe,
+    // and `enabled` points to a 4-byte BOOL value as required by DWMWA_USE_IMMERSIVE_DARK_MODE.
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const enabled).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if hr < 0 {
+        eprintln!("DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE) failed: 0x{hr:08x}");
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_win11_dark_titlebar(_cc: &eframe::CreationContext<'_>) {}
