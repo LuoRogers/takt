@@ -43,11 +43,16 @@ fn main() -> eframe::Result {
         }
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Takt")
+        .with_inner_size([1120.0, 720.0])
+        .with_min_inner_size([640.0, 400.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Takt")
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([640.0, 400.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -71,34 +76,42 @@ fn main() -> eframe::Result {
 }
 
 fn configure_theme(ctx: &egui::Context) {
+    let popup_bg = Color32::from_rgb(0x1C, 0x20, 0x27);
+    let popup_border = Color32::from_rgb(0x2D, 0x33, 0x3F);
+
     let mut visuals = Visuals::dark();
-    visuals.window_fill = BG_CANVAS;
+    visuals.window_fill = popup_bg;
     visuals.panel_fill = BG_BAR;
     visuals.extreme_bg_color = BG_CANVAS;
     visuals.faint_bg_color = BG_BAR;
     visuals.code_bg_color = BG_CANVAS;
 
-    visuals.widgets.noninteractive.bg_fill = BG_BAR;
-    visuals.widgets.noninteractive.weak_bg_fill = BG_BAR;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
+    visuals.widgets.noninteractive.bg_fill = popup_bg;
+    visuals.widgets.noninteractive.weak_bg_fill = popup_bg;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, popup_border);
 
     visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
     visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+    visuals.widgets.inactive.expansion = 0.0;
 
     visuals.widgets.hovered.bg_fill = BG_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+    visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = BG_HOVER;
     visuals.widgets.active.weak_bg_fill = BG_HOVER;
     visuals.widgets.active.bg_stroke = Stroke::NONE;
+    visuals.widgets.active.expansion = 0.0;
 
     visuals.selection.bg_fill = BG_HOVER;
     visuals.selection.stroke = Stroke::NONE;
-    visuals.window_stroke = Stroke::NONE;
+    visuals.window_stroke = Stroke::new(1.0, popup_border);
 
-    ctx.set_visuals(visuals);
+    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
+    ctx.set_visuals_of(egui::Theme::Light, visuals);
     ctx.all_styles_mut(|style| {
         style.interaction.selectable_labels = false;
     });

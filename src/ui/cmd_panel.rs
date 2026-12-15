@@ -2,7 +2,7 @@ use std::path::Path;
 
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
-    RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
 use crate::commands::{Action, CommandItem, collect_groups, filter_commands};
@@ -241,62 +241,61 @@ fn show_group_and_tools_row(
     groups: &[String],
     state: &mut CmdPanelState,
 ) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let tools_w = 56.0;
-        let groups_w = (ui.available_width() - tools_w).max(100.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
 
-        ui.allocate_ui(Vec2::new(groups_w, 24.0), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                if group_capsule(ui, "全部", state.selected_group.is_none()).clicked() {
-                    state.selected_group = None;
-                    state.selected_idx = 0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("分组").color(COLOR_IDLE).size(11.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+
+                let (bc_color, bc_fill) = if state.broadcast {
+                    (COLOR_CONNECTING, BG_HOVER)
+                } else {
+                    (TEXT_MUTED, Color32::TRANSPARENT)
+                };
+                let bc_tip = if state.broadcast {
+                    "群发已开启（点击关闭）"
+                } else {
+                    "群发至所有已连接标签"
+                };
+                if flat_btn(ui, "((•))", bc_color, bc_fill, 11.5, [28.0, 22.0])
+                    .on_hover_text(bc_tip)
+                    .clicked()
+                {
+                    state.broadcast = !state.broadcast;
                 }
-                for group in groups {
-                    let active = state.selected_group.as_deref() == Some(group.as_str());
-                    if group_capsule(ui, group, active).clicked() {
-                        state.selected_group = Some(group.clone());
-                        state.selected_idx = 0;
-                    }
+                if flat_btn(
+                    ui,
+                    "+ 新建",
+                    TEXT_MUTED,
+                    Color32::TRANSPARENT,
+                    11.5,
+                    [44.0, 22.0],
+                )
+                .on_hover_text("新建命令")
+                .clicked()
+                {
+                    state.editor = Some(CmdEditorDraft::new_empty(
+                        commands,
+                        state.selected_group.as_deref(),
+                    ));
                 }
             });
         });
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-
-            let (bc_color, bc_fill) = if state.broadcast {
-                (COLOR_CONNECTING, BG_HOVER)
-            } else {
-                (TEXT_MUTED, Color32::TRANSPARENT)
-            };
-            let bc_tip = if state.broadcast {
-                "群发已开启（点击关闭）"
-            } else {
-                "群发至所有已连接标签"
-            };
-            if flat_btn(ui, "((•))", bc_color, bc_fill, 11.5, [28.0, 22.0])
-                .on_hover_text(bc_tip)
-                .clicked()
-            {
-                state.broadcast = !state.broadcast;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            if group_capsule(ui, "全部", state.selected_group.is_none()).clicked() {
+                state.selected_group = None;
+                state.selected_idx = 0;
             }
-            if flat_btn(
-                ui,
-                "+",
-                TEXT_MUTED,
-                Color32::TRANSPARENT,
-                14.0,
-                [22.0, 22.0],
-            )
-            .on_hover_text("新建命令")
-            .clicked()
-            {
-                state.editor = Some(CmdEditorDraft::new_empty(
-                    commands,
-                    state.selected_group.as_deref(),
-                ));
+            for group in groups {
+                let active = state.selected_group.as_deref() == Some(group.as_str());
+                if group_capsule(ui, group, active).clicked() {
+                    state.selected_group = Some(group.clone());
+                    state.selected_idx = 0;
+                }
             }
         });
     });
@@ -321,12 +320,46 @@ fn flat_btn(
 }
 
 fn group_capsule(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let (bg, fg) = if active {
-        (BG_HOVER, TEXT_PRIMARY)
+    let font_id = egui::FontId::proportional(11.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id, TEXT_PRIMARY);
+    let size = Vec2::new(galley.size().x + 16.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+
+    let (bg, border, fg) = if active {
+        (
+            Color32::from_rgb(0x1E, 0x2C, 0x3C),
+            COLOR_CYAN,
+            TEXT_PRIMARY,
+        )
+    } else if hovered {
+        (BG_HOVER, Color32::from_rgb(0x3B, 0x44, 0x54), TEXT_PRIMARY)
     } else {
-        (Color32::TRANSPARENT, TEXT_MUTED)
+        (
+            Color32::from_rgb(0x14, 0x17, 0x1D),
+            INPUT_BORDER,
+            Color32::from_rgb(0x98, 0xA2, 0xB3),
+        )
     };
-    flat_btn(ui, label, fg, bg, 11.5, [0.0, 22.0])
+
+    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(11.5),
+        fg,
+    );
+    resp
 }
 
 fn show_command_row(
