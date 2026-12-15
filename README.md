@@ -95,30 +95,38 @@ action = { type = "lua", script = "scripts/batch_flash.lua" }
 
 | 快捷键 | 作用 |
 | --- | --- |
+| `Alt+G` / `Ctrl+Shift+G` | 切换单标签 / 自动网格平铺视图 |
+| `Ctrl+,` | 打开 / 关闭独立分栏设置界面 |
 | `Ctrl+Shift+L` | 聚焦地址栏（短码 / IP） |
 | `Ctrl+T` / `Ctrl+W` | 新建 / 关闭标签 |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+1..9` | 切换标签 |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+1..9` | 切换标签 / 网格窗格 |
 | `Ctrl+K` | 聚焦命令抽屉搜索框，回车发送 |
 | `Ctrl+Shift+F` | 回滚缓冲区搜索 |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 字体缩放 / 重置 |
-| `F11` | 极简模式（只留终端画布与状态栏） |
+| `F11` | 极简全屏模式（兼容多机监控墙） |
+
+> **安全说明**：为适配局域网频繁重装/刷机设备免确认直连，Takt 默认跳过 SSH 服务器主机密钥校验，且 `config.toml` 中保存的默认密码为本地明文。请在受控局域网环境中使用，并妥善保管本地 `config.toml`（不要将其提交到公共仓库）。
 
 ## Lua 脚本
 
-脚本放在 `scripts/`，由 `login_script` 或命令条目触发。宿主 API：
+脚本放在 `scripts/`，由 `login_script` 或命令条目触发。完整开发手册见 [docs/LUA_SCRIPTING_GUIDE.md](docs/LUA_SCRIPTING_GUIDE.md)。宿主 API：
 
 | API | 说明 |
 | --- | --- |
-| `term.send(str)` / `term.send_line(str)` | 发送内容，后者补 `\r` |
-| `term.mark()` | 记录回显游标，配合等待使用 |
-| `term.wait_for(regex, timeout_ms)` | 在剥离 ANSI 的回显流上做尾部正则等待，返回匹配与捕获组，超时返回 `nil` |
-| `term.sleep(ms)` | 可被急停打断的等待 |
-| `xfer.rz_file(path)` / `xfer.sz_save([name])` | 静默上传本地文件 / 预置接收保存名 |
-| `session.ip()` / `session.wait_reconnect(timeout_ms)` | 当前主机 IP / 等待重连成功 |
-| `config.get(key)` | 读取配置项 |
-| `record.append_csv(path, dedup_key, cols)` | 带时间戳去重追加 CSV 台账 |
-| `clipboard.set(str)` | 写入剪贴板 |
+| `term.exec(cmd, [timeout_ms])` | 带防回显自匹配哨兵执行命令，返回 `output, exit_code` |
+| `term.expect(patterns, timeout_ms)` | 多分支 Rust 正则同时等待，返回 `idx, full, caps...` |
+| `term.send(str)` / `term.send_line(str)` / `term.ctrl_c()` | 发送内容 / 补 `\r` / 发送 `SIGINT` |
+| `term.mark()` / `term.read()` / `term.wait_for(regex, timeout_ms)` / `term.sleep(ms)` | 回显游标、读取清洗输出、单正则等待与可急停延时 |
+| `fs.read` / `fs.write` / `fs.append` / `fs.append_unique` / `fs.exists` / `fs.list` / `fs.mkdir` / `fs.remove` | 本地文件操作；写入 API 在进程内串行执行，`append_unique` 按 CSV 第 2 列精确去重 |
+| `re.match` / `re.find_all` / `re.replace` | Rust 正则匹配、全量提取与替换 |
+| `xfer.rz_file(path)` / `xfer.rz_files(paths)` / `xfer.sz_save([name])` | 静默单/多文件上传与预置接收保存名 |
+| `session.ip()` / `port()` / `user()` / `target()` / `is_connected()` / `wait_reconnect(ms)` | 会话元信息与重启重连等待 |
+| `config.get(key)` / `config.all()` | 读取配置项或完整只读配置表，包含明文密码 |
+| `clipboard.set(str)` / `clipboard.get()` | 读写系统剪贴板 |
+| `time.now([fmt])` / `time.unix()` | 格式化本地时间 / 秒级时间戳 |
 | `ui.status(msg)` / `ui.confirm(msg)` | 状态栏原地提示 / 状态栏原地确认 |
+
+`fs.append_unique` 的查重与追加只在同一 Takt 进程内串行，CSV 字段需为简单逗号分隔值。避免将 `config.all()` 结果写入日志或对外发送。
 
 示例（上传文件、重启并等待重连）：
 

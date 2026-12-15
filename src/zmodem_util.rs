@@ -1,5 +1,5 @@
-use std::fs::File;
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -23,13 +23,30 @@ pub struct TransferProgress {
     pub speed_bps: f64,
 }
 
-pub enum TransferOutcome {
-    Completed { msg: String, trailing: Vec<u8> },
-    Canceled,
+pub struct TransferOutcome {
+    pub status: TransferStatus,
+    pub trailing: Vec<u8>,
+    pub notice: Option<String>,
+}
+
+pub enum TransferStatus {
+    Completed(String),
+    Canceled(String),
     Failed(String),
     ConnectionClosed,
     DisconnectRequested,
     ShutdownRequested,
+    DeferredCmd(Box<crate::ssh_session::UiCmd>),
+}
+
+impl TransferOutcome {
+    pub fn new(status: TransferStatus, trailing: Vec<u8>, notice: Option<String>) -> Self {
+        Self {
+            status,
+            trailing,
+            notice,
+        }
+    }
 }
 
 pub(crate) struct SpeedTracker {
@@ -109,6 +126,52 @@ pub fn detect_zmodem_trigger(data: &[u8]) -> Option<(ZmodemTrigger, usize)> {
     None
 }
 
+/// Returns how many trailing bytes at the end of `data` could be the start of a
+/// ZModem hex header (`**\x18B00` / `*\x18B00` / `**\x18B01` / `*\x18B01`) split
+/// across SSH packets. Normal terminal output returns `0` immediately.
+pub fn trailing_zmodem_prefix_len(data: &[u8]) -> usize {
+    const PATTERNS: [&[u8]; 4] = [b"**\x18B00", b"**\x18B01", ZRQINIT_HEX, ZRINIT_HEX];
+    let max_hold = data.len().min(5);
+    for len in (1..=max_hold).rev() {
+        let suffix = &data[data.len() - len..];
+        if PATTERNS
+            .iter()
+            .any(|pat| pat.len() > len && pat.starts_with(suffix))
+        {
+            return len;
+        }
+    }
+    0
+}
+
+/// Splits an incoming SSH chunk with `pending` trailing prefix under strict
+/// single-ownership semantics: every byte goes EITHER to terminal output OR to
+/// ZModem, never both.
+pub fn split_sniff_chunk(
+    pending: &mut Vec<u8>,
+    chunk: &[u8],
+) -> (Vec<u8>, Option<(ZmodemTrigger, Vec<u8>)>) {
+    let mut combined = Vec::with_capacity(pending.len() + chunk.len());
+    combined.extend_from_slice(pending);
+    combined.extend_from_slice(chunk);
+
+    if let Some((trigger, start)) = detect_zmodem_trigger(&combined) {
+        let to_term = combined[..start].to_vec();
+        let to_zmodem = combined[start..].to_vec();
+        pending.clear();
+        return (to_term, Some((trigger, to_zmodem)));
+    }
+
+    let hold = trailing_zmodem_prefix_len(&combined);
+    let emit_len = combined.len() - hold;
+    let to_term = combined[..emit_len].to_vec();
+    pending.clear();
+    if hold > 0 {
+        pending.extend_from_slice(&combined[emit_len..]);
+    }
+    (to_term, None)
+}
+
 /// Decodes raw wire filename bytes with UTF-8 tolerance, strips any directory/path
 /// traversal components, and replaces Windows-illegal characters with `_`.
 pub fn sanitize_filename(raw: &[u8]) -> String {
@@ -151,28 +214,45 @@ pub fn split_stem_and_ext(filename: &str) -> (&str, &str) {
     }
 }
 
-/// Resolves a non-colliding path inside `dir`. If `dir/filename` already exists,
-/// appends `_YYYYMMDD_HHMMSS` before the extension (supporting `.tar.gz` etc.).
-pub fn resolve_unique_path(dir: &Path, filename: &str, now: DateTime<Local>) -> PathBuf {
+/// Atomically creates a non-colliding file inside `dir` using `create_new(true)`
+/// to eliminate TOCTOU races when concurrent sessions receive the same filename.
+pub fn create_unique_file(
+    dir: &Path,
+    filename: &str,
+    now: DateTime<Local>,
+) -> io::Result<(File, PathBuf)> {
     let direct = dir.join(filename);
-    if !direct.exists() {
-        return direct;
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&direct)
+    {
+        Ok(f) => return Ok((f, direct)),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
     }
 
     let (stem, ext) = split_stem_and_ext(filename);
     let stamp = now.format("%Y%m%d_%H%M%S");
     let first = dir.join(format!("{stem}_{stamp}{ext}"));
-    if !first.exists() {
-        return first;
+    match OpenOptions::new().write(true).create_new(true).open(&first) {
+        Ok(f) => return Ok((f, first)),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
     }
 
     let mut suffix = 1u32;
     loop {
         let candidate = dir.join(format!("{stem}_{stamp}_{suffix}{ext}"));
-        if !candidate.exists() {
-            return candidate;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => return Ok((f, candidate)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => suffix += 1,
+            Err(err) => return Err(err),
         }
-        suffix += 1;
     }
 }
 
@@ -202,6 +282,7 @@ pub(crate) async fn dispatch_zmodem(
     w: &mut crate::ssh_transport::WorkerCtx,
     conn: &mut crate::ssh_transport::ActiveConnection,
     cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ssh_session::UiCmd>,
+    last_params: Option<&mut crate::ssh_session::ConnectParams>,
     trigger: ZmodemTrigger,
     initial_bytes: &[u8],
 ) -> TransferOutcome {
@@ -242,7 +323,9 @@ pub(crate) async fn dispatch_zmodem(
             };
             let outcome = crate::zmodem_bridge::run_zmodem_receive(
                 conn,
+                &w.term,
                 cmd_rx,
+                last_params,
                 initial_bytes,
                 dir,
                 override_name,
@@ -251,7 +334,7 @@ pub(crate) async fn dispatch_zmodem(
             .await;
             if let Some(tx) = done_tx
                 && tx
-                    .send(matches!(outcome, TransferOutcome::Completed { .. }))
+                    .send(matches!(&outcome.status, TransferStatus::Completed(_)))
                     .is_err()
             {
                 eprintln!("sz_save waiter dropped before completion");
@@ -266,7 +349,9 @@ pub(crate) async fn dispatch_zmodem(
             let cfg = w.transfer_cfg.clone();
             let outcome = crate::zmodem_bridge::run_zmodem_send(
                 conn,
+                &w.term,
                 cmd_rx,
+                last_params,
                 initial_bytes,
                 &cfg,
                 forced,
@@ -275,7 +360,7 @@ pub(crate) async fn dispatch_zmodem(
             .await;
             if let Some(tx) = done_tx
                 && tx
-                    .send(matches!(outcome, TransferOutcome::Completed { .. }))
+                    .send(matches!(&outcome.status, TransferStatus::Completed(_)))
                     .is_err()
             {
                 eprintln!("rz_file waiter dropped before completion");
@@ -293,8 +378,8 @@ mod tests {
     use chrono::{Local, TimeZone};
 
     use super::{
-        ZmodemTrigger, compute_short_sha256, detect_zmodem_trigger, resolve_unique_path,
-        sanitize_filename, split_stem_and_ext,
+        ZmodemTrigger, compute_short_sha256, create_unique_file, detect_zmodem_trigger,
+        sanitize_filename, split_sniff_chunk, split_stem_and_ext, trailing_zmodem_prefix_len,
     };
 
     #[test]
@@ -309,6 +394,27 @@ mod tests {
         assert_eq!(detect_zmodem_trigger(rz), Some((ZmodemTrigger::SendRz, 12)));
 
         assert_eq!(detect_zmodem_trigger(b"normal terminal output"), None);
+
+        // Trailing partial prefix detection for split SSH chunks
+        assert_eq!(trailing_zmodem_prefix_len(b"normal prompt$ "), 0);
+        assert_eq!(trailing_zmodem_prefix_len(b"hello *"), 1);
+        assert_eq!(trailing_zmodem_prefix_len(b"hello **"), 2);
+        assert_eq!(trailing_zmodem_prefix_len(b"hello **\x18B0"), 5);
+        assert_eq!(trailing_zmodem_prefix_len(b"hello *\x18B"), 3);
+
+        // Single-ownership split test: header split across two chunks never leaks to terminal
+        let mut pending = Vec::new();
+        let (out1, trig1) = split_sniff_chunk(&mut pending, b"rz\r**");
+        assert_eq!(out1, b"rz\r");
+        assert!(trig1.is_none());
+        assert_eq!(pending, b"**");
+
+        let (out2, trig2) = split_sniff_chunk(&mut pending, b"\x18B00000000000000\r\n");
+        assert!(out2.is_empty());
+        assert!(pending.is_empty());
+        let (kind, payload) = trig2.expect("trigger on second chunk");
+        assert_eq!(kind, ZmodemTrigger::ReceiveSz);
+        assert_eq!(payload, b"**\x18B00000000000000\r\n");
     }
 
     #[test]
@@ -345,8 +451,10 @@ mod tests {
             .with_ymd_and_hms(2026, 12, 14, 21, 55, 10)
             .single()
             .expect("valid local dt");
-        let resolved = resolve_unique_path(&dir, "fw.tar.gz", dt);
-        assert_eq!(resolved, dir.join("fw_20261214_215510.tar.gz"));
+        let (_, p1) = create_unique_file(&dir, "fw.tar.gz", dt).expect("atomic 1");
+        assert_eq!(p1, dir.join("fw_20261214_215510.tar.gz"));
+        let (_, p2) = create_unique_file(&dir, "fw.tar.gz", dt).expect("atomic 2");
+        assert_eq!(p2, dir.join("fw_20261214_215510_1.tar.gz"));
 
         let sha = compute_short_sha256(&existing).expect("sha256");
         assert_eq!(sha, "2cf24d");

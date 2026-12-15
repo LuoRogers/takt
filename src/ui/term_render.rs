@@ -3,6 +3,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
+use crate::config::CursorStyle;
 use crate::ssh_session::{SshSessionHandle, lock_term};
 use crate::ui::term_codec::{BG_CANVAS, CURSOR_BG, SELECTION_BG, dim_color, resolve_color};
 use crate::ui::term_search::{SEARCH_ACTIVE_BG, SEARCH_MATCH_BG, TermSearchState};
@@ -31,6 +32,7 @@ pub(crate) fn capture_snapshot(
     cols: u16,
     rows: u16,
     has_focus: bool,
+    cursor_style: CursorStyle,
     search: &TermSearchState,
 ) -> RenderSnapshot {
     let term = lock_term(session.term());
@@ -85,7 +87,7 @@ pub(crate) fn capture_snapshot(
                     && cell.point.column.0 >= m.start_col
                     && cell.point.column.0 < m.end_col
             });
-        let final_bg = if is_cursor && has_focus {
+        let final_bg = if is_cursor && has_focus && cursor_style == CursorStyle::Block {
             cursor_painted = true;
             fg = BG_CANVAS;
             CURSOR_BG
@@ -99,7 +101,7 @@ pub(crate) fn capture_snapshot(
         } else {
             bg
         };
-        if is_cursor && !has_focus {
+        if is_cursor && (!has_focus || cursor_style != CursorStyle::Block) {
             cursor_painted = true;
         }
 
@@ -150,6 +152,7 @@ pub(crate) fn paint_snapshot(
     cell_height: f32,
     rows: u16,
     has_focus: bool,
+    cursor_style: CursorStyle,
     snap: &RenderSnapshot,
 ) {
     let painter = ui.painter_at(outer_rect);
@@ -278,9 +281,16 @@ pub(crate) fn paint_snapshot(
                 Stroke::new(1.0, cell.fg),
             );
         }
-        if cell.is_cursor && !has_focus {
-            let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_width, cell_height));
-            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, CURSOR_BG), StrokeKind::Inside);
+        if cell.is_cursor && (!has_focus || cursor_style != CursorStyle::Block) {
+            paint_cursor_shape(
+                &painter,
+                x,
+                y,
+                cell_width,
+                cell_height,
+                has_focus,
+                cursor_style,
+            );
         }
     }
     flush_text(&mut run_meta, &mut run_text);
@@ -288,12 +298,15 @@ pub(crate) fn paint_snapshot(
     if let Some((col, row)) = snap.cursor_pos {
         let cx = inner_rect.min.x + (col as f32) * cell_width;
         let cy = inner_rect.min.y + (row as f32) * cell_height;
-        let rect = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_width, cell_height));
-        if has_focus {
-            painter.rect_filled(rect, 0.0, CURSOR_BG);
-        } else {
-            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, CURSOR_BG), StrokeKind::Inside);
-        }
+        paint_cursor_shape(
+            &painter,
+            cx,
+            cy,
+            cell_width,
+            cell_height,
+            has_focus,
+            cursor_style,
+        );
     }
 
     if snap.display_offset > 0 && snap.history_size > 0 {
@@ -328,4 +341,36 @@ fn paint_bg_run(
         Vec2::new(((c1 - c0) as f32) * cell_width, cell_height),
     );
     painter.rect_filled(rect, 0.0, color);
+}
+
+fn paint_cursor_shape(
+    painter: &egui::Painter,
+    x: f32,
+    y: f32,
+    cell_width: f32,
+    cell_height: f32,
+    has_focus: bool,
+    style: CursorStyle,
+) {
+    let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_width, cell_height));
+    if !has_focus {
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, CURSOR_BG), StrokeKind::Inside);
+        return;
+    }
+    match style {
+        CursorStyle::Block => {
+            painter.rect_filled(rect, 0.0, CURSOR_BG);
+        }
+        CursorStyle::Bar => {
+            let bar = Rect::from_min_size(Pos2::new(x, y + 1.0), Vec2::new(2.0, cell_height - 2.0));
+            painter.rect_filled(bar, 0.0, CURSOR_BG);
+        }
+        CursorStyle::Underline => {
+            let ul = Rect::from_min_size(
+                Pos2::new(x, y + cell_height - 2.0),
+                Vec2::new(cell_width, 2.0),
+            );
+            painter.rect_filled(ul, 0.0, CURSOR_BG);
+        }
+    }
 }

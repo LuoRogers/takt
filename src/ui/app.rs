@@ -12,9 +12,11 @@ use crate::config::{
     save as save_config,
 };
 use crate::ssh_session::ConnectParams;
+use crate::ssh_transport::set_repaint_interval_ms;
 use crate::ui::cmd_panel::{CmdPanelAction, CmdPanelState, show_cmd_panel};
+use crate::ui::grid_view::{GRID_PAGE_SIZE, GridAction, ViewMode, paginate_grid, show_grid_view};
 use crate::ui::session_actions::{DispatchResult, TabSession, dispatch_command, poll_all_tabs};
-use crate::ui::settings_popover::FirmwareLockWatcher;
+use crate::ui::settings_view::{FirmwareLockWatcher, SettingsOutcome, show_settings_view};
 use crate::ui::status_bar::{StatusBarAction, show_status_bar};
 use crate::ui::terminal::BG_CANVAS;
 pub use crate::ui::top_bar::{BG_BAR, BG_HOVER};
@@ -37,6 +39,8 @@ pub struct TaktApp {
     config_open: bool,
     config_draft: ConfigDraft,
     firmware_lock: FirmwareLockWatcher,
+    view_mode: ViewMode,
+    grid_page: usize,
     zen_mode: bool,
     toast: Option<(String, Instant)>,
     local_error: Option<String>,
@@ -80,6 +84,8 @@ impl TaktApp {
             config_open: false,
             config_draft,
             firmware_lock: FirmwareLockWatcher::default(),
+            view_mode: ViewMode::Tabs,
+            grid_page: 0,
             zen_mode: false,
             toast: None,
             local_error,
@@ -140,6 +146,7 @@ impl TaktApp {
             );
             self.tabs.push(tab);
             self.active_tab = self.tabs.len() - 1;
+            self.sync_grid_page_to_active();
         }
 
         let history_entry = if resolved.port == self.config.connection.default_port {
@@ -197,7 +204,23 @@ impl TaktApp {
         );
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
+        self.sync_grid_page_to_active();
         self.local_error = None;
+        self.focus_terminal_next = true;
+    }
+
+    fn sync_grid_page_to_active(&mut self) {
+        self.grid_page = self.active_tab / GRID_PAGE_SIZE;
+    }
+
+    fn toggle_view_mode(&mut self) {
+        self.view_mode = match self.view_mode {
+            ViewMode::Tabs => {
+                self.sync_grid_page_to_active();
+                ViewMode::Grid
+            }
+            ViewMode::Grid => ViewMode::Tabs,
+        };
         self.focus_terminal_next = true;
     }
 
@@ -226,6 +249,7 @@ impl TaktApp {
         } else if idx < self.active_tab {
             self.active_tab -= 1;
         }
+        self.sync_grid_page_to_active();
         self.local_error = None;
         self.focus_terminal_next = true;
     }
@@ -261,10 +285,13 @@ impl TaktApp {
         } else if self.active_tab == target {
             self.active_tab = idx;
         }
+        self.sync_grid_page_to_active();
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let mut toggle_zen = false;
+        let mut toggle_grid = false;
+        let mut toggle_settings = false;
         let mut focus_cmd_search = false;
         let mut open_term_search = false;
         let mut focus_addr = false;
@@ -281,6 +308,13 @@ impl TaktApp {
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::NONE, Key::F11) {
                 toggle_zen = true;
+            }
+            let alt_g = consume_alt_g_shortcuts(&mut i.events);
+            if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::G) || alt_g {
+                toggle_grid = true;
+            }
+            if i.consume_key(egui::Modifiers::CTRL, Key::Comma) {
+                toggle_settings = true;
             }
             if i.consume_key(egui::Modifiers::CTRL, Key::K) {
                 focus_cmd_search = true;
@@ -330,6 +364,23 @@ impl TaktApp {
             self.config_open = false;
             self.focus_terminal_next = true;
         }
+        if toggle_grid {
+            self.config_open = false;
+            self.toggle_view_mode();
+        }
+        if toggle_settings {
+            if self.zen_mode {
+                self.zen_mode = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+            self.config_open = !self.config_open;
+            self.history_open = false;
+            if self.config_open {
+                self.config_draft = ConfigDraft::from_config(&self.config);
+            } else {
+                self.focus_terminal_next = true;
+            }
+        }
         if focus_cmd_search {
             if self.zen_mode {
                 self.zen_mode = false;
@@ -355,12 +406,14 @@ impl TaktApp {
             && n < self.tabs.len()
         {
             self.active_tab = n;
+            self.sync_grid_page_to_active();
             self.local_error = None;
             self.focus_terminal_next = true;
         }
         if cycle_dir != 0 && self.tabs.len() > 1 {
             let len = self.tabs.len() as i32;
             self.active_tab = ((self.active_tab as i32 + cycle_dir).rem_euclid(len)) as usize;
+            self.sync_grid_page_to_active();
             self.local_error = None;
             self.focus_terminal_next = true;
         }
@@ -368,6 +421,38 @@ impl TaktApp {
             self.close_tab(ctx, self.active_tab);
         }
     }
+}
+
+fn consume_alt_g_shortcuts(events: &mut Vec<egui::Event>) -> bool {
+    let mut consumed = false;
+    let mut index = 0;
+    while index < events.len() {
+        let is_alt_g = matches!(
+            &events[index],
+            egui::Event::Key {
+                key: Key::G,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.matches_logically(egui::Modifiers::ALT)
+        );
+        if !is_alt_g {
+            index += 1;
+            continue;
+        }
+
+        events.remove(index);
+        if index < events.len()
+            && matches!(
+                &events[index],
+                egui::Event::Text(text) if text.eq_ignore_ascii_case("g")
+            )
+        {
+            events.remove(index);
+        }
+        consumed = true;
+    }
+    consumed
 }
 
 impl eframe::App for TaktApp {
@@ -406,6 +491,16 @@ impl eframe::App for TaktApp {
             }
         }
 
+        let page_info = paginate_grid(self.tabs.len(), self.grid_page);
+        self.grid_page = page_info.page;
+        let grid_interval = (1000 / self.config.grid.refresh_hz.clamp(15, 60)).max(16);
+        let repaint_ms = if self.view_mode == ViewMode::Grid && page_info.visible_count() >= 2 {
+            grid_interval
+        } else {
+            16
+        };
+        set_repaint_interval_ms(repaint_ms);
+
         if !self.zen_mode {
             let tab_visuals: Vec<TabVisual> = self
                 .tabs
@@ -422,6 +517,11 @@ impl eframe::App for TaktApp {
                     }
                 })
                 .collect();
+            let grid_page_badge = if self.view_mode == ViewMode::Grid && page_info.total_pages > 1 {
+                Some((page_info.page, page_info.total_pages))
+            } else {
+                None
+            };
 
             match show_top_bar(
                 ui,
@@ -430,10 +530,11 @@ impl eframe::App for TaktApp {
                 &mut self.focus_target_input_next,
                 &self.history,
                 &tab_visuals,
+                self.view_mode == ViewMode::Grid,
+                grid_page_badge,
                 self.cmd_panel.open,
+                self.config_open,
                 &mut self.history_open,
-                &mut self.config_open,
-                &mut self.config_draft,
             ) {
                 TopBarAction::None => {}
                 TopBarAction::ConnectInput => {
@@ -443,6 +544,7 @@ impl eframe::App for TaktApp {
                 TopBarAction::ConnectHistory(entry) => self.connect_target(&ctx, &entry),
                 TopBarAction::SelectTab(idx) if idx < self.tabs.len() => {
                     self.active_tab = idx;
+                    self.sync_grid_page_to_active();
                     self.local_error = None;
                     self.focus_terminal_next = true;
                 }
@@ -452,6 +554,7 @@ impl eframe::App for TaktApp {
                 TopBarAction::DuplicateTab(idx) => self.duplicate_tab(&ctx, idx),
                 TopBarAction::ReconnectTab(idx) if idx < self.tabs.len() => {
                     self.active_tab = idx;
+                    self.sync_grid_page_to_active();
                     self.local_error = None;
                     if let Err(err) = self.tabs[idx].session.reconnect_now() {
                         self.local_error = Some(err);
@@ -468,31 +571,31 @@ impl eframe::App for TaktApp {
                 TopBarAction::ClearTab(_) => {}
                 TopBarAction::MoveTab(idx, delta) => self.move_tab(idx, delta),
                 TopBarAction::NewTab => self.add_new_tab(&ctx),
+                TopBarAction::ToggleViewMode => self.toggle_view_mode(),
+                TopBarAction::StepGridPage(delta) => {
+                    let next = (self.grid_page as i32 + delta)
+                        .clamp(0, page_info.total_pages.saturating_sub(1) as i32)
+                        as usize;
+                    if next != self.grid_page {
+                        self.grid_page = next;
+                        let next_page = paginate_grid(self.tabs.len(), self.grid_page);
+                        if self.active_tab < next_page.start || self.active_tab >= next_page.end {
+                            self.active_tab =
+                                next_page.start.min(self.tabs.len().saturating_sub(1));
+                        }
+                        self.focus_terminal_next = true;
+                    }
+                }
                 TopBarAction::ToggleCmdPanel => {
                     self.cmd_panel.open = !self.cmd_panel.open;
                     self.focus_terminal_next = true;
                 }
-                TopBarAction::SaveConfig(new_cfg) => {
-                    let transfer_changed = new_cfg.transfer != self.config.transfer;
-                    self.config = new_cfg;
-                    for tab in &self.tabs {
-                        if let Err(err) = tab
-                            .session
-                            .update_transfer_config(self.config.transfer.clone())
-                        {
-                            self.local_error = Some(err);
-                        }
-                    }
-                    if transfer_changed {
-                        self.firmware_lock
-                            .refresh(&self.runtime, &ctx, &self.config.transfer);
-                    }
-                    match save_config(Path::new(CONFIG_FILE_NAME), &self.config) {
-                        Ok(()) => {
-                            self.local_error = None;
-                            self.show_toast(&ctx, "已保存");
-                        }
-                        Err(err) => self.local_error = Some(err),
+                TopBarAction::ToggleSettings => {
+                    self.config_open = !self.config_open;
+                    if self.config_open {
+                        self.config_draft = ConfigDraft::from_config(&self.config);
+                    } else {
+                        self.focus_terminal_next = true;
                     }
                 }
             }
@@ -669,9 +772,40 @@ impl eframe::App for TaktApp {
         }
 
         let mut welcome_action = WelcomeAction::None;
+        let mut grid_action = GridAction::None;
+        let mut settings_outcome = SettingsOutcome::None;
+        let grid_page_now = paginate_grid(self.tabs.len(), self.grid_page);
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG_CANVAS))
             .show(ui, |ui| {
+                if self.config_open {
+                    settings_outcome =
+                        show_settings_view(ui, &mut self.config_draft, self.firmware_lock.info());
+                    return;
+                }
+                if self.view_mode == ViewMode::Grid {
+                    let focus_now = self.focus_terminal_next;
+                    self.focus_terminal_next = false;
+                    let out = show_grid_view(
+                        ui,
+                        &mut self.tabs,
+                        self.active_tab,
+                        grid_page_now,
+                        &self.config.connection.ip_prefix,
+                        &self.config.terminal,
+                        &self.config.grid,
+                        self.cmd_panel.broadcast,
+                        focus_now,
+                    );
+                    if out.copied {
+                        self.show_toast(&ctx, "已复制");
+                    }
+                    if let Some(err) = out.error {
+                        self.local_error = Some(err);
+                    }
+                    grid_action = out.action;
+                    return;
+                }
                 if self.tabs[self.active_tab].is_idle() {
                     welcome_action = show_welcome_view(ui, &self.config, &self.history);
                     return;
@@ -679,7 +813,9 @@ impl eframe::App for TaktApp {
                 let focus_now = self.focus_terminal_next;
                 self.focus_terminal_next = false;
                 let tab = &mut self.tabs[self.active_tab];
-                let outcome = tab.terminal.show(ui, &tab.session, focus_now);
+                let outcome = tab
+                    .terminal
+                    .show(ui, &tab.session, focus_now, &self.config.terminal);
                 if outcome.copied {
                     self.show_toast(&ctx, "已复制");
                 }
@@ -687,6 +823,68 @@ impl eframe::App for TaktApp {
                     self.local_error = Some(err);
                 }
             });
+        match settings_outcome {
+            SettingsOutcome::None => {}
+            SettingsOutcome::Close => {
+                self.config_open = false;
+                self.focus_terminal_next = true;
+            }
+            SettingsOutcome::Save(new_cfg) => {
+                let new_cfg = *new_cfg;
+                let transfer_changed = new_cfg.transfer != self.config.transfer;
+                self.config = new_cfg;
+                self.config_open = false;
+                let mut session_err: Option<String> = None;
+                if transfer_changed {
+                    for tab in &self.tabs {
+                        if let Err(err) = tab
+                            .session
+                            .update_transfer_config(self.config.transfer.clone())
+                            && session_err.is_none()
+                        {
+                            session_err = Some(err);
+                        }
+                    }
+                    self.firmware_lock
+                        .refresh(&self.runtime, &ctx, &self.config.transfer);
+                }
+                match (
+                    save_config(Path::new(CONFIG_FILE_NAME), &self.config),
+                    session_err,
+                ) {
+                    (Ok(()), None) => {
+                        self.local_error = None;
+                        self.show_toast(&ctx, "配置已保存");
+                    }
+                    (Ok(()), Some(err)) => {
+                        self.local_error = Some(format!("配置已保存，但会话同步失败: {err}"));
+                    }
+                    (Err(save_err), None) => self.local_error = Some(save_err),
+                    (Err(save_err), Some(sess_err)) => {
+                        self.local_error = Some(format!("{save_err}；会话同步失败: {sess_err}"));
+                    }
+                }
+                self.focus_terminal_next = true;
+            }
+        }
+        match grid_action {
+            GridAction::None => {}
+            GridAction::FocusTab(idx) if idx < self.tabs.len() => {
+                self.active_tab = idx;
+                self.local_error = None;
+                self.focus_terminal_next = true;
+            }
+            GridAction::FocusTab(_) => {}
+            GridAction::DrillDownTab(idx) if idx < self.tabs.len() => {
+                self.active_tab = idx;
+                self.view_mode = ViewMode::Tabs;
+                self.local_error = None;
+                self.focus_terminal_next = true;
+            }
+            GridAction::DrillDownTab(_) => {}
+            GridAction::CloseTab(idx) => self.close_tab(&ctx, idx),
+            GridAction::NewTab => self.add_new_tab(&ctx),
+        }
         match welcome_action {
             WelcomeAction::None => {}
             WelcomeAction::Connect(target) => self.connect_target(&ctx, &target),
@@ -698,5 +896,53 @@ impl eframe::App for TaktApp {
         }
 
         paint_window_border(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Event, Key, Modifiers};
+
+    use super::consume_alt_g_shortcuts;
+
+    fn alt_g_key() -> Event {
+        Event::Key {
+            key: Key::G,
+            physical_key: Some(Key::G),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        }
+    }
+
+    #[test]
+    fn alt_g_consumes_only_its_adjacent_text() {
+        let mut events = vec![
+            alt_g_key(),
+            Event::Text("g".to_string()),
+            Event::Key {
+                key: Key::G,
+                physical_key: Some(Key::G),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text("g".to_string()),
+        ];
+
+        assert!(consume_alt_g_shortcuts(&mut events));
+        assert_eq!(
+            events,
+            vec![
+                Event::Key {
+                    key: Key::G,
+                    physical_key: Some(Key::G),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::Text("g".to_string()),
+            ]
+        );
     }
 }

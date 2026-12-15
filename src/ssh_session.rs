@@ -17,6 +17,7 @@ use crate::ssh_transport::{
 };
 pub use crate::ssh_transport::{SessionBridge, SharedTerm, TermEventProxy, TermSize, lock_term};
 use crate::zmodem_bridge::{TransferOutcome, TransferProgress};
+use crate::zmodem_util::TransferStatus;
 use crate::zmodem_util::dispatch_zmodem;
 
 const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
@@ -296,6 +297,7 @@ async fn session_worker(
                     match cmd {
                         UiCmd::SendBytes(data) => {
                             if let Err(err) = conn.channel.data(data.as_slice()).await {
+                                flush_sniff_tail(&mut w, &mut sniff_tail);
                                 active = None;
                                 on_unexpected_drop(&mut w, last_params.as_ref(), format!("SSH write error: {err}"), &mut reconnect_wait);
                             }
@@ -303,6 +305,7 @@ async fn session_worker(
                         UiCmd::Resize { cols, rows } => {
                             resize_term(&w.term, cols, rows, last_params.as_mut());
                             if let Err(err) = conn.channel.window_change(u32::from(cols), u32::from(rows), 0, 0).await {
+                                flush_sniff_tail(&mut w, &mut sniff_tail);
                                 active = None;
                                 on_unexpected_drop(&mut w, last_params.as_ref(), format!("SSH resize error: {err}"), &mut reconnect_wait);
                             }
@@ -316,6 +319,7 @@ async fn session_worker(
                         }
                         UiCmd::CancelTransfer => clear_pending_zmodem(&mut w),
                         UiCmd::Disconnect => {
+                            flush_sniff_tail(&mut w, &mut sniff_tail);
                             clear_pending_zmodem(&mut w);
                             if let Some(old) = active.take() {
                                 close_connection(old).await;
@@ -324,6 +328,7 @@ async fn session_worker(
                             publish_disconnected(&mut w, last_params.as_ref());
                         }
                         UiCmd::Connect(params) => {
+                            flush_sniff_tail(&mut w, &mut sniff_tail);
                             clear_pending_zmodem(&mut w);
                             if let Some(old) = active.take() {
                                 close_connection(old).await;
@@ -332,6 +337,7 @@ async fn session_worker(
                             pending_connect = Some((params, None));
                         }
                         UiCmd::ReconnectNow => {
+                            flush_sniff_tail(&mut w, &mut sniff_tail);
                             if let Some(old) = active.take() {
                                 close_connection(old).await;
                             }
@@ -339,40 +345,108 @@ async fn session_worker(
                                 pending_connect = Some((params, None));
                             }
                         }
-                        UiCmd::Shutdown => break,
+                        UiCmd::Shutdown => {
+                            flush_sniff_tail(&mut w, &mut sniff_tail);
+                            break;
+                        }
                     }
+                }
+                () = wait_sniff_flush(!sniff_tail.is_empty()) => {
+                    flush_sniff_tail(&mut w, &mut sniff_tail);
                 }
                 msg = conn.channel.wait() => {
                     match msg {
                         Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                             if let Some((trigger, init_bytes)) = sniff_and_feed(&mut w, &mut sniff_tail, data.as_ref()) {
-                                let outcome = dispatch_zmodem(&mut w, conn, &mut cmd_rx, trigger, &init_bytes).await;
+                                let outcome = dispatch_zmodem(&mut w, conn, &mut cmd_rx, last_params.as_mut(), trigger, &init_bytes).await;
                                 sniff_tail.clear();
-                                match outcome {
-                                    TransferOutcome::Completed { msg, trailing } => {
-                                        if !trailing.is_empty() {
-                                            process_incoming_bytes(&w.term, &w.echo, &mut w.parser, &trailing);
-                                        }
-                                        set_notice_and_publish(&mut w, conn, msg);
+                                let TransferOutcome {
+                                    status,
+                                    trailing,
+                                    notice,
+                                } = outcome;
+                                if !trailing.is_empty() {
+                                    process_incoming_bytes(
+                                        &w.term,
+                                        &w.echo,
+                                        &mut w.parser,
+                                        &trailing,
+                                    );
+                                }
+                                match status {
+                                    TransferStatus::Completed(msg)
+                                    | TransferStatus::Canceled(msg)
+                                    | TransferStatus::Failed(msg) => {
+                                        set_notice_and_publish(
+                                            &mut w,
+                                            conn,
+                                            combine_transfer_notice(msg, notice),
+                                        );
                                     }
-                                    TransferOutcome::Canceled => set_notice_and_publish(&mut w, conn, "Transfer canceled".to_string()),
-                                    TransferOutcome::Failed(err) => set_notice_and_publish(&mut w, conn, err),
-                                    TransferOutcome::ConnectionClosed => {
+                                    TransferStatus::ConnectionClosed => {
+                                        let reason = combine_transfer_notice(
+                                            "connection closed".to_string(),
+                                            notice,
+                                        );
+                                        record_transfer_notice(&mut w, reason.clone());
                                         active = None;
-                                        on_unexpected_drop(&mut w, last_params.as_ref(), "connection closed".to_string(), &mut reconnect_wait);
+                                        on_unexpected_drop(&mut w, last_params.as_ref(), reason, &mut reconnect_wait);
                                     }
-                                    TransferOutcome::DisconnectRequested => {
+                                    TransferStatus::DisconnectRequested => {
+                                        if let Some(msg) = notice {
+                                            record_transfer_notice(&mut w, msg);
+                                        }
                                         if let Some(old) = active.take() {
                                             close_connection(old).await;
                                         }
                                         reconnect_wait = None;
                                         publish_disconnected(&mut w, last_params.as_ref());
                                     }
-                                    TransferOutcome::ShutdownRequested => break,
+                                    TransferStatus::ShutdownRequested => break,
+                                    TransferStatus::DeferredCmd(cmd) => match *cmd {
+                                        UiCmd::Connect(params) => {
+                                            if let Some(msg) = notice {
+                                                record_transfer_notice(&mut w, msg);
+                                            }
+                                            if let Some(old) = active.take() {
+                                                close_connection(old).await;
+                                            }
+                                            clear_pending_zmodem(&mut w);
+                                            reconnect_wait = None;
+                                            last_params = Some(params.clone());
+                                            pending_connect = Some((params, None));
+                                        }
+                                        UiCmd::ReconnectNow => {
+                                            if let Some(msg) = notice {
+                                                record_transfer_notice(&mut w, msg);
+                                            }
+                                            if let Some(old) = active.take() {
+                                                close_connection(old).await;
+                                            }
+                                            clear_pending_zmodem(&mut w);
+                                            reconnect_wait = None;
+                                            if let Some(params) = last_params.clone() {
+                                                pending_connect = Some((params, None));
+                                            }
+                                        }
+                                        UiCmd::UpdateTransferConfig(cfg) => {
+                                            w.transfer_cfg = cfg;
+                                            set_notice_and_publish(
+                                                &mut w,
+                                                conn,
+                                                combine_transfer_notice(
+                                                    "Transfer canceled".to_string(),
+                                                    notice,
+                                                ),
+                                            );
+                                        }
+                                        _ => {}
+                                    },
                                 }
                             }
                         }
                         Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                            flush_sniff_tail(&mut w, &mut sniff_tail);
                             active = None;
                             on_unexpected_drop(&mut w, last_params.as_ref(), "connection closed".to_string(), &mut reconnect_wait);
                         }
@@ -465,8 +539,7 @@ async fn session_worker(
 }
 
 fn set_notice_and_publish(w: &mut WorkerCtx, conn: &ActiveConnection, msg: String) {
-    w.notice_seq = w.notice_seq.saturating_add(1);
-    w.last_notice = Some((w.notice_seq, msg));
+    record_transfer_notice(w, msg);
     publish_snapshot(
         w,
         SessionSnapshot {
@@ -478,6 +551,18 @@ fn set_notice_and_publish(w: &mut WorkerCtx, conn: &ActiveConnection, msg: Strin
             transfer_notice: w.last_notice.clone(),
         },
     );
+}
+
+fn record_transfer_notice(w: &mut WorkerCtx, msg: String) {
+    w.notice_seq = w.notice_seq.saturating_add(1);
+    w.last_notice = Some((w.notice_seq, msg));
+}
+
+fn combine_transfer_notice(msg: String, notice: Option<String>) -> String {
+    match notice {
+        Some(notice) => format!("{msg} ({notice})"),
+        None => msg,
+    }
 }
 
 async fn attempt_connect(
@@ -533,4 +618,20 @@ async fn attempt_connect(
         return ConnectOutcome::Connected(conn);
     }
     outcome
+}
+
+async fn wait_sniff_flush(has_pending: bool) {
+    if has_pending {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn flush_sniff_tail(w: &mut WorkerCtx, sniff_tail: &mut Vec<u8>) {
+    if !sniff_tail.is_empty() {
+        process_incoming_bytes(&w.term, &w.echo, &mut w.parser, sniff_tail);
+        sniff_tail.clear();
+        w.throttle.notify();
+    }
 }

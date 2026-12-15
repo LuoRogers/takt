@@ -9,36 +9,52 @@ use tokio::sync::mpsc;
 use zmodem2::{Action, Event, FileInfo, Position, Receiver, Sender};
 
 use crate::config::TransferConfig;
-use crate::ssh_session::UiCmd;
-use crate::ssh_transport::ActiveConnection;
-use crate::zmodem_util::{SpeedTracker, ZMODEM_CANCEL_SEQ, resolve_unique_path, sanitize_filename};
+use crate::ssh_session::{ConnectParams, UiCmd};
+use crate::ssh_transport::{ActiveConnection, SharedTerm, resize_term};
+use crate::zmodem_util::{
+    SpeedTracker, TransferStatus, ZMODEM_CANCEL_SEQ, create_unique_file, sanitize_filename,
+};
 pub use crate::zmodem_util::{TransferDirection, TransferOutcome, TransferProgress};
 
 const WIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_zmodem_receive(
     conn: &mut ActiveConnection,
+    term: &SharedTerm,
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCmd>,
+    mut last_params: Option<&mut ConnectParams>,
     initial_bytes: &[u8],
     download_dir: &Path,
     mut override_name: Option<String>,
     mut on_progress: impl FnMut(TransferProgress),
 ) -> TransferOutcome {
+    let mut rx_buf = initial_bytes.to_vec();
     if let Err(err) = fs::create_dir_all(download_dir) {
-        send_cancel_seq(conn).await;
-        return TransferOutcome::Failed(format!("cannot create {}: {err}", download_dir.display()));
+        let cancel_err = send_cancel_seq(conn).await;
+        return fail_outcome(
+            format!("cannot create {}: {err}", download_dir.display()),
+            cancel_err,
+            None,
+            rx_buf,
+        );
     }
 
     let mut receiver = match Receiver::with_flow_control(0, true) {
         Ok(r) => r,
         Err(err) => {
-            send_cancel_seq(conn).await;
-            return TransferOutcome::Failed(format!("zmodem receiver init: {err:?}"));
+            let cancel_err = send_cancel_seq(conn).await;
+            return fail_outcome(
+                format!("zmodem receiver init: {err:?}"),
+                cancel_err,
+                None,
+                rx_buf,
+            );
         }
     };
 
-    let mut rx_buf = initial_bytes.to_vec();
     let mut current_file: Option<File> = None;
+    let mut current_path: Option<PathBuf> = None;
     let mut current_name = String::new();
     let mut last_saved_name = String::new();
     let mut transferred = 0u64;
@@ -51,26 +67,47 @@ pub(crate) async fn run_zmodem_receive(
                 let len = bytes.len();
                 let owned = bytes.to_vec();
                 if let Err(err) = conn.channel.data(owned.as_slice()).await {
-                    return TransferOutcome::Failed(format!("SSH write failed: {err}"));
+                    let clean_err = cleanup_partial_file(&mut current_file, &mut current_path);
+                    return fail_outcome(
+                        format!("SSH write failed: {err}"),
+                        None,
+                        clean_err,
+                        rx_buf,
+                    );
                 }
                 receiver.wire_written(len);
             }
             Action::WriteFile(bytes) => {
                 let len = bytes.len();
                 let Some(file) = current_file.as_mut() else {
-                    send_cancel_seq(conn).await;
-                    return TransferOutcome::Failed("received data before file header".to_string());
+                    let cancel_err = send_cancel_seq(conn).await;
+                    return fail_outcome(
+                        "received data before file header".to_string(),
+                        cancel_err,
+                        None,
+                        rx_buf,
+                    );
                 };
                 if let Err(err) = file.write_all(bytes) {
-                    drop(current_file.take());
-                    send_cancel_seq(conn).await;
-                    return TransferOutcome::Failed(format!("disk write error: {err}"));
+                    let clean_err = cleanup_partial_file(&mut current_file, &mut current_path);
+                    let cancel_err = send_cancel_seq(conn).await;
+                    return fail_outcome(
+                        format!("disk write error: {err}"),
+                        cancel_err,
+                        clean_err,
+                        rx_buf,
+                    );
                 }
                 transferred = transferred.saturating_add(len as u64);
                 if let Err(err) = receiver.file_written(len) {
-                    drop(current_file.take());
-                    send_cancel_seq(conn).await;
-                    return TransferOutcome::Failed(format!("zmodem file_written: {err:?}"));
+                    let clean_err = cleanup_partial_file(&mut current_file, &mut current_path);
+                    let cancel_err = send_cancel_seq(conn).await;
+                    return fail_outcome(
+                        format!("zmodem file_written: {err:?}"),
+                        cancel_err,
+                        clean_err,
+                        rx_buf,
+                    );
                 }
                 tracker.maybe_emit(
                     TransferDirection::Receive,
@@ -82,21 +119,31 @@ pub(crate) async fn run_zmodem_receive(
                 );
             }
             Action::Event(Event::FileStarted(info)) => {
+                if let Some(clean_err) = cleanup_partial_file(&mut current_file, &mut current_path)
+                {
+                    let cancel_err = send_cancel_seq(conn).await;
+                    return fail_outcome(
+                        "failed to remove previous incomplete file".to_string(),
+                        cancel_err,
+                        Some(clean_err),
+                        rx_buf,
+                    );
+                }
                 let clean = match override_name.take() {
                     Some(custom) if !custom.trim().is_empty() => {
                         sanitize_filename(custom.as_bytes())
                     }
                     _ => sanitize_filename(info.name),
                 };
-                let target_path = resolve_unique_path(download_dir, &clean, Local::now());
-                let saved_name = target_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&clean)
-                    .to_string();
-                match File::create(&target_path) {
-                    Ok(f) => {
+                match create_unique_file(download_dir, &clean, Local::now()) {
+                    Ok((f, target_path)) => {
+                        let saved_name = target_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&clean)
+                            .to_string();
                         current_file = Some(f);
+                        current_path = Some(target_path);
                         current_name = saved_name.clone();
                         last_saved_name = saved_name;
                         transferred = 0;
@@ -112,11 +159,13 @@ pub(crate) async fn run_zmodem_receive(
                         );
                     }
                     Err(err) => {
-                        send_cancel_seq(conn).await;
-                        return TransferOutcome::Failed(format!(
-                            "create {} failed: {err}",
-                            target_path.display()
-                        ));
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return fail_outcome(
+                            format!("create {clean} in {} failed: {err}", download_dir.display()),
+                            cancel_err,
+                            None,
+                            rx_buf,
+                        );
                     }
                 }
             }
@@ -124,9 +173,17 @@ pub(crate) async fn run_zmodem_receive(
                 if let Some(mut f) = current_file.take()
                     && let Err(err) = f.flush()
                 {
-                    send_cancel_seq(conn).await;
-                    return TransferOutcome::Failed(format!("flush failed: {err}"));
+                    drop(f);
+                    let clean_err = cleanup_partial_file(&mut current_file, &mut current_path);
+                    let cancel_err = send_cancel_seq(conn).await;
+                    return fail_outcome(
+                        format!("flush failed: {err}"),
+                        cancel_err,
+                        clean_err,
+                        rx_buf,
+                    );
                 }
+                current_path = None;
                 tracker.maybe_emit(
                     TransferDirection::Receive,
                     &current_name,
@@ -137,12 +194,25 @@ pub(crate) async fn run_zmodem_receive(
                 );
             }
             Action::Event(Event::SessionCompleted) => {
-                drop(current_file.take());
+                if let Some(clean_err) = cleanup_partial_file(&mut current_file, &mut current_path)
+                {
+                    return fail_outcome(
+                        "ZModem session ended with an incomplete file".to_string(),
+                        None,
+                        Some(clean_err),
+                        rx_buf,
+                    );
+                }
                 while let Action::WriteWire(bytes) = receiver.poll() {
                     let len = bytes.len();
                     let owned = bytes.to_vec();
                     if let Err(err) = conn.channel.data(owned.as_slice()).await {
-                        return TransferOutcome::Failed(format!("SSH write failed: {err}"));
+                        return fail_outcome(
+                            format!("SSH write failed: {err}"),
+                            None,
+                            None,
+                            rx_buf,
+                        );
                     }
                     receiver.wire_written(len);
                 }
@@ -151,14 +221,11 @@ pub(crate) async fn run_zmodem_receive(
                 } else {
                     format!("Saved {last_saved_name}")
                 };
-                return TransferOutcome::Completed {
-                    msg,
-                    trailing: rx_buf,
-                };
+                return TransferOutcome::new(TransferStatus::Completed(msg), rx_buf, None);
             }
             Action::Event(Event::Aborted) => {
-                drop(current_file.take());
-                return TransferOutcome::Canceled;
+                let clean_err = cleanup_partial_file(&mut current_file, &mut current_path);
+                return cancel_outcome(None, clean_err, rx_buf);
             }
             Action::Idle => {
                 if !rx_buf.is_empty() {
@@ -169,35 +236,84 @@ pub(crate) async fn run_zmodem_receive(
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            drop(current_file.take());
-                            send_cancel_seq(conn).await;
-                            return TransferOutcome::Failed(format!("zmodem rx error: {err:?}"));
+                            let clean_err =
+                                cleanup_partial_file(&mut current_file, &mut current_path);
+                            let cancel_err = send_cancel_seq(conn).await;
+                            return fail_outcome(
+                                format!("zmodem rx error: {err:?}"),
+                                cancel_err,
+                                clean_err,
+                                rx_buf,
+                            );
                         }
                     }
                 }
-                match wait_next_wire_or_cmd(conn, cmd_rx, &mut rx_buf).await {
+                match wait_next_wire_or_cmd(
+                    conn,
+                    term,
+                    cmd_rx,
+                    last_params.as_deref_mut(),
+                    &mut rx_buf,
+                )
+                .await
+                {
                     WireWait::Data => {}
                     WireWait::Timeout => {
                         if let Err(err) = receiver.timeout() {
-                            drop(current_file.take());
-                            send_cancel_seq(conn).await;
-                            return TransferOutcome::Failed(format!("zmodem timeout: {err:?}"));
+                            let clean_err =
+                                cleanup_partial_file(&mut current_file, &mut current_path);
+                            let cancel_err = send_cancel_seq(conn).await;
+                            return fail_outcome(
+                                format!("zmodem timeout: {err:?}"),
+                                cancel_err,
+                                clean_err,
+                                rx_buf,
+                            );
                         }
                     }
                     WireWait::Cancel => {
-                        drop(current_file.take());
-                        send_cancel_seq(conn).await;
-                        return TransferOutcome::Canceled;
+                        let clean_err = cleanup_partial_file(&mut current_file, &mut current_path);
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return cancel_outcome(cancel_err, clean_err, rx_buf);
                     }
-                    WireWait::Closed => return TransferOutcome::ConnectionClosed,
+                    WireWait::Closed => {
+                        let notice = cleanup_partial_file(&mut current_file, &mut current_path);
+                        return TransferOutcome::new(
+                            TransferStatus::ConnectionClosed,
+                            rx_buf,
+                            notice,
+                        );
+                    }
                     WireWait::Disconnect => {
-                        drop(current_file.take());
-                        send_cancel_seq(conn).await;
-                        return TransferOutcome::DisconnectRequested;
+                        let clean_err = cleanup_partial_file(&mut current_file, &mut current_path);
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return TransferOutcome::new(
+                            TransferStatus::DisconnectRequested,
+                            rx_buf,
+                            combine_errors(clean_err, cancel_err),
+                        );
                     }
                     WireWait::Shutdown => {
-                        drop(current_file.take());
-                        return TransferOutcome::ShutdownRequested;
+                        let notice = cleanup_partial_file(&mut current_file, &mut current_path);
+                        return TransferOutcome::new(
+                            TransferStatus::ShutdownRequested,
+                            rx_buf,
+                            notice,
+                        );
+                    }
+                    WireWait::DeferredCmd(cmd) => {
+                        let clean_err = cleanup_partial_file(&mut current_file, &mut current_path);
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return TransferOutcome::new(
+                            TransferStatus::DeferredCmd(cmd),
+                            rx_buf,
+                            combine_errors(clean_err, cancel_err),
+                        );
+                    }
+                    WireWait::ResizeError(err) => {
+                        let clean_err = cleanup_partial_file(&mut current_file, &mut current_path);
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return fail_outcome(err, cancel_err, clean_err, rx_buf);
                     }
                 }
             }
@@ -206,29 +322,48 @@ pub(crate) async fn run_zmodem_receive(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_zmodem_send(
     conn: &mut ActiveConnection,
+    term: &SharedTerm,
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCmd>,
+    mut last_params: Option<&mut ConnectParams>,
     initial_bytes: &[u8],
     transfer_cfg: &TransferConfig,
     forced_files: Option<Vec<PathBuf>>,
     mut on_progress: impl FnMut(TransferProgress),
 ) -> TransferOutcome {
-    let files = match pick_send_files(cmd_rx, transfer_cfg, forced_files).await {
+    let mut rx_buf = initial_bytes.to_vec();
+    let files = match pick_send_files(
+        conn,
+        term,
+        cmd_rx,
+        last_params.as_deref_mut(),
+        transfer_cfg,
+        forced_files,
+    )
+    .await
+    {
         PickResult::Files(list) if !list.is_empty() => list,
         PickResult::Files(_) | PickResult::Canceled => {
-            send_cancel_seq(conn).await;
-            return TransferOutcome::Canceled;
+            let cancel_err = send_cancel_seq(conn).await;
+            return cancel_outcome(cancel_err, None, rx_buf);
         }
         PickResult::Failed(err) => {
-            send_cancel_seq(conn).await;
-            return TransferOutcome::Failed(err);
+            let cancel_err = send_cancel_seq(conn).await;
+            return fail_outcome(err, cancel_err, None, rx_buf);
         }
         PickResult::Disconnect => {
-            send_cancel_seq(conn).await;
-            return TransferOutcome::DisconnectRequested;
+            let cancel_err = send_cancel_seq(conn).await;
+            return TransferOutcome::new(TransferStatus::DisconnectRequested, rx_buf, cancel_err);
         }
-        PickResult::Shutdown => return TransferOutcome::ShutdownRequested,
+        PickResult::Shutdown => {
+            return TransferOutcome::new(TransferStatus::ShutdownRequested, rx_buf, None);
+        }
+        PickResult::DeferredCmd(cmd) => {
+            let cancel_err = send_cancel_seq(conn).await;
+            return TransferOutcome::new(TransferStatus::DeferredCmd(cmd), rx_buf, cancel_err);
+        }
     };
 
     let mut sender = match Sender::new() {
@@ -237,12 +372,16 @@ pub(crate) async fn run_zmodem_send(
             s
         }
         Err(err) => {
-            send_cancel_seq(conn).await;
-            return TransferOutcome::Failed(format!("zmodem sender init: {err:?}"));
+            let cancel_err = send_cancel_seq(conn).await;
+            return fail_outcome(
+                format!("zmodem sender init: {err:?}"),
+                cancel_err,
+                None,
+                rx_buf,
+            );
         }
     };
 
-    let mut rx_buf = initial_bytes.to_vec();
     let mut file_idx = 0usize;
     let mut active_file: Option<(File, String, u64)> = None;
     let mut last_sent_name = String::new();
@@ -250,8 +389,8 @@ pub(crate) async fn run_zmodem_send(
     let mut tracker = SpeedTracker::new();
 
     if let Err(err) = queue_next_file(&mut sender, &files, &mut file_idx, &mut active_file) {
-        send_cancel_seq(conn).await;
-        return TransferOutcome::Failed(err);
+        let cancel_err = send_cancel_seq(conn).await;
+        return fail_outcome(err, cancel_err, None, rx_buf);
     }
 
     loop {
@@ -260,33 +399,53 @@ pub(crate) async fn run_zmodem_send(
                 let len = bytes.len();
                 let owned = bytes.to_vec();
                 if let Err(err) = conn.channel.data(owned.as_slice()).await {
-                    return TransferOutcome::Failed(format!("SSH write failed: {err}"));
+                    return fail_outcome(format!("SSH write failed: {err}"), None, None, rx_buf);
                 }
                 sender.wire_written(len);
             }
             Action::ReadFile { offset, max_len } => {
                 let Some((file, name, total)) = active_file.as_mut() else {
-                    send_cancel_seq(conn).await;
-                    return TransferOutcome::Failed("missing active send file".to_string());
+                    let cancel_err = send_cancel_seq(conn).await;
+                    return fail_outcome(
+                        "missing active send file".to_string(),
+                        cancel_err,
+                        None,
+                        rx_buf,
+                    );
                 };
                 if read_buf.len() < max_len {
                     read_buf.resize(max_len, 0);
                 }
                 let off = u64::from(offset.get());
                 if let Err(err) = file.seek(SeekFrom::Start(off)) {
-                    send_cancel_seq(conn).await;
-                    return TransferOutcome::Failed(format!("file seek failed: {err}"));
+                    let cancel_err = send_cancel_seq(conn).await;
+                    return fail_outcome(
+                        format!("file seek failed: {err}"),
+                        cancel_err,
+                        None,
+                        rx_buf,
+                    );
                 }
                 let n = match file.read(&mut read_buf[..max_len]) {
                     Ok(n) => n,
                     Err(err) => {
-                        send_cancel_seq(conn).await;
-                        return TransferOutcome::Failed(format!("file read failed: {err}"));
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return fail_outcome(
+                            format!("file read failed: {err}"),
+                            cancel_err,
+                            None,
+                            rx_buf,
+                        );
                     }
                 };
                 if let Err(err) = sender.submit_file(&read_buf[..n]) {
-                    send_cancel_seq(conn).await;
-                    return TransferOutcome::Failed(format!("zmodem submit_file: {err:?}"));
+                    let cancel_err = send_cancel_seq(conn).await;
+                    return fail_outcome(
+                        format!("zmodem submit_file: {err:?}"),
+                        cancel_err,
+                        None,
+                        rx_buf,
+                    );
                 }
                 let sent = off.saturating_add(n as u64);
                 tracker.maybe_emit(
@@ -315,12 +474,17 @@ pub(crate) async fn run_zmodem_send(
                     if let Err(err) =
                         queue_next_file(&mut sender, &files, &mut file_idx, &mut active_file)
                     {
-                        send_cancel_seq(conn).await;
-                        return TransferOutcome::Failed(err);
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return fail_outcome(err, cancel_err, None, rx_buf);
                     }
                 } else if let Err(err) = sender.finish() {
-                    send_cancel_seq(conn).await;
-                    return TransferOutcome::Failed(format!("zmodem finish: {err:?}"));
+                    let cancel_err = send_cancel_seq(conn).await;
+                    return fail_outcome(
+                        format!("zmodem finish: {err:?}"),
+                        cancel_err,
+                        None,
+                        rx_buf,
+                    );
                 }
             }
             Action::Event(Event::SessionCompleted) => {
@@ -328,7 +492,12 @@ pub(crate) async fn run_zmodem_send(
                     let len = bytes.len();
                     let owned = bytes.to_vec();
                     if let Err(err) = conn.channel.data(owned.as_slice()).await {
-                        return TransferOutcome::Failed(format!("SSH write failed: {err}"));
+                        return fail_outcome(
+                            format!("SSH write failed: {err}"),
+                            None,
+                            None,
+                            rx_buf,
+                        );
                     }
                     sender.wire_written(len);
                 }
@@ -337,12 +506,9 @@ pub(crate) async fn run_zmodem_send(
                 } else {
                     format!("Uploaded {last_sent_name}")
                 };
-                return TransferOutcome::Completed {
-                    msg,
-                    trailing: rx_buf,
-                };
+                return TransferOutcome::new(TransferStatus::Completed(msg), rx_buf, None);
             }
-            Action::Event(Event::Aborted) => return TransferOutcome::Canceled,
+            Action::Event(Event::Aborted) => return cancel_outcome(None, None, rx_buf),
             Action::Idle => {
                 if !rx_buf.is_empty() {
                     match sender.submit_wire(&rx_buf) {
@@ -352,29 +518,75 @@ pub(crate) async fn run_zmodem_send(
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            send_cancel_seq(conn).await;
-                            return TransferOutcome::Failed(format!("zmodem tx error: {err:?}"));
+                            let cancel_err = send_cancel_seq(conn).await;
+                            return fail_outcome(
+                                format!("zmodem tx error: {err:?}"),
+                                cancel_err,
+                                None,
+                                rx_buf,
+                            );
                         }
                     }
                 }
-                match wait_next_wire_or_cmd(conn, cmd_rx, &mut rx_buf).await {
+                match wait_next_wire_or_cmd(
+                    conn,
+                    term,
+                    cmd_rx,
+                    last_params.as_deref_mut(),
+                    &mut rx_buf,
+                )
+                .await
+                {
                     WireWait::Data => {}
                     WireWait::Timeout => {
                         if let Err(err) = sender.timeout() {
-                            send_cancel_seq(conn).await;
-                            return TransferOutcome::Failed(format!("zmodem timeout: {err:?}"));
+                            let cancel_err = send_cancel_seq(conn).await;
+                            return fail_outcome(
+                                format!("zmodem timeout: {err:?}"),
+                                cancel_err,
+                                None,
+                                rx_buf,
+                            );
                         }
                     }
                     WireWait::Cancel => {
-                        send_cancel_seq(conn).await;
-                        return TransferOutcome::Canceled;
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return cancel_outcome(cancel_err, None, rx_buf);
                     }
-                    WireWait::Closed => return TransferOutcome::ConnectionClosed,
+                    WireWait::Closed => {
+                        return TransferOutcome::new(
+                            TransferStatus::ConnectionClosed,
+                            rx_buf,
+                            None,
+                        );
+                    }
                     WireWait::Disconnect => {
-                        send_cancel_seq(conn).await;
-                        return TransferOutcome::DisconnectRequested;
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return TransferOutcome::new(
+                            TransferStatus::DisconnectRequested,
+                            rx_buf,
+                            cancel_err,
+                        );
                     }
-                    WireWait::Shutdown => return TransferOutcome::ShutdownRequested,
+                    WireWait::Shutdown => {
+                        return TransferOutcome::new(
+                            TransferStatus::ShutdownRequested,
+                            rx_buf,
+                            None,
+                        );
+                    }
+                    WireWait::DeferredCmd(cmd) => {
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return TransferOutcome::new(
+                            TransferStatus::DeferredCmd(cmd),
+                            rx_buf,
+                            cancel_err,
+                        );
+                    }
+                    WireWait::ResizeError(err) => {
+                        let cancel_err = send_cancel_seq(conn).await;
+                        return fail_outcome(err, cancel_err, None, rx_buf);
+                    }
                 }
             }
             _ => {}
@@ -426,10 +638,14 @@ enum PickResult {
     Failed(String),
     Disconnect,
     Shutdown,
+    DeferredCmd(Box<UiCmd>),
 }
 
 async fn pick_send_files(
+    conn: &mut ActiveConnection,
+    term: &SharedTerm,
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCmd>,
+    mut last_params: Option<&mut ConnectParams>,
     cfg: &TransferConfig,
     forced_files: Option<Vec<PathBuf>>,
 ) -> PickResult {
@@ -474,8 +690,24 @@ async fn pick_send_files(
                 match cmd {
                     Some(UiCmd::CancelTransfer) => return PickResult::Canceled,
                     Some(UiCmd::SendBytes(bytes)) if bytes.contains(&0x03) => return PickResult::Canceled,
+                    Some(UiCmd::Resize { cols, rows }) => {
+                        if let Err(err) = apply_transfer_resize(
+                            conn,
+                            term,
+                            last_params.as_deref_mut(),
+                            cols,
+                            rows,
+                        )
+                        .await
+                        {
+                            return PickResult::Failed(err);
+                        }
+                    }
                     Some(UiCmd::Disconnect) => return PickResult::Disconnect,
                     Some(UiCmd::Shutdown) | None => return PickResult::Shutdown,
+                    Some(other @ (UiCmd::Connect(_) | UiCmd::ReconnectNow | UiCmd::UpdateTransferConfig(_))) => {
+                        return PickResult::DeferredCmd(Box::new(other));
+                    }
                     Some(_) => {}
                 }
             }
@@ -490,11 +722,15 @@ enum WireWait {
     Closed,
     Disconnect,
     Shutdown,
+    DeferredCmd(Box<UiCmd>),
+    ResizeError(String),
 }
 
 async fn wait_next_wire_or_cmd(
     conn: &mut ActiveConnection,
+    term: &SharedTerm,
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCmd>,
+    mut last_params: Option<&mut ConnectParams>,
     rx_buf: &mut Vec<u8>,
 ) -> WireWait {
     let deadline = tokio::time::sleep(WIRE_TIMEOUT);
@@ -517,8 +753,24 @@ async fn wait_next_wire_or_cmd(
                 match cmd {
                     Some(UiCmd::CancelTransfer) => return WireWait::Cancel,
                     Some(UiCmd::SendBytes(bytes)) if bytes.contains(&0x03) => return WireWait::Cancel,
+                    Some(UiCmd::Resize { cols, rows }) => {
+                        if let Err(err) = apply_transfer_resize(
+                            conn,
+                            term,
+                            last_params.as_deref_mut(),
+                            cols,
+                            rows,
+                        )
+                        .await
+                        {
+                            return WireWait::ResizeError(err);
+                        }
+                    }
                     Some(UiCmd::Disconnect) => return WireWait::Disconnect,
                     Some(UiCmd::Shutdown) | None => return WireWait::Shutdown,
+                    Some(other @ (UiCmd::Connect(_) | UiCmd::ReconnectNow | UiCmd::UpdateTransferConfig(_))) => {
+                        return WireWait::DeferredCmd(Box::new(other));
+                    }
                     Some(_) => {}
                 }
             }
@@ -526,8 +778,91 @@ async fn wait_next_wire_or_cmd(
     }
 }
 
-async fn send_cancel_seq(conn: &mut ActiveConnection) {
-    if let Err(err) = conn.channel.data(ZMODEM_CANCEL_SEQ).await {
-        eprintln!("failed to send ZModem cancel sequence: {err}");
+async fn apply_transfer_resize(
+    conn: &mut ActiveConnection,
+    term: &SharedTerm,
+    last_params: Option<&mut ConnectParams>,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    resize_term(term, cols, rows, last_params);
+    conn.channel
+        .window_change(u32::from(cols), u32::from(rows), 0, 0)
+        .await
+        .map_err(|err| format!("SSH resize error: {err}"))
+}
+
+fn cleanup_partial_file(file: &mut Option<File>, path: &mut Option<PathBuf>) -> Option<String> {
+    drop(file.take());
+    if let Some(p) = path.take()
+        && let Err(err) = fs::remove_file(&p)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Some(format!(
+            "failed to remove partial file {}: {err}",
+            p.display()
+        ));
     }
+    None
+}
+
+async fn send_cancel_seq(conn: &mut ActiveConnection) -> Option<String> {
+    conn.channel
+        .data(ZMODEM_CANCEL_SEQ)
+        .await
+        .err()
+        .map(|err| format!("cancel seq write failed: {err}"))
+}
+
+fn combine_errors(first: Option<String>, second: Option<String>) -> Option<String> {
+    let errors: Vec<String> = [first, second].into_iter().flatten().collect();
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+fn cancel_outcome(
+    cancel_err: Option<String>,
+    clean_err: Option<String>,
+    trailing: Vec<u8>,
+) -> TransferOutcome {
+    let mut extras = Vec::new();
+    if let Some(e) = clean_err {
+        extras.push(e);
+    }
+    if let Some(e) = cancel_err {
+        extras.push(e);
+    }
+    if extras.is_empty() {
+        TransferOutcome::new(
+            TransferStatus::Canceled("Transfer canceled".to_string()),
+            trailing,
+            None,
+        )
+    } else {
+        TransferOutcome::new(
+            TransferStatus::Failed(format!("Transfer canceled ({})", extras.join("; "))),
+            trailing,
+            None,
+        )
+    }
+}
+
+fn fail_outcome(
+    base: String,
+    cancel_err: Option<String>,
+    clean_err: Option<String>,
+    trailing: Vec<u8>,
+) -> TransferOutcome {
+    let mut extras = Vec::new();
+    if let Some(e) = clean_err {
+        extras.push(e);
+    }
+    if let Some(e) = cancel_err {
+        extras.push(e);
+    }
+    let msg = if extras.is_empty() {
+        base
+    } else {
+        format!("{base} ({})", extras.join("; "))
+    };
+    TransferOutcome::new(TransferStatus::Failed(msg), trailing, None)
 }

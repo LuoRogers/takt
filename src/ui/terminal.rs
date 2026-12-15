@@ -1,9 +1,12 @@
+use std::time::{Duration, Instant};
+
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use eframe::egui::{self, CursorIcon, EventFilter, FontId, ImeEvent, Key, Pos2, Rect, Sense};
 
+use crate::config::{CursorStyle, TerminalConfig};
 use crate::ssh_session::{SshSessionHandle, lock_term};
 pub use crate::ui::term_codec::BG_CANVAS;
 use crate::ui::term_codec::{
@@ -14,23 +17,58 @@ use crate::ui::term_search::{TermSearchState, show_scroll_bottom_pill, show_sear
 
 const PADDING_X: f32 = 12.0;
 const PADDING_Y: f32 = 10.0;
+const COMPACT_PADDING_X: f32 = 6.0;
+const COMPACT_PADDING_Y: f32 = 5.0;
 const DEFAULT_FONT_SIZE: f32 = 14.0;
-const MIN_FONT_SIZE: f32 = 10.0;
-const MAX_FONT_SIZE: f32 = 26.0;
-const LINE_HEIGHT_RATIO: f32 = 1.25;
+const MIN_FONT_SIZE: f32 = 9.0;
+const MAX_FONT_SIZE: f32 = 28.0;
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Copy)]
+pub struct TerminalRenderOpts {
+    pub base_font_size: f32,
+    pub line_height: f32,
+    pub cursor_style: CursorStyle,
+    pub copy_on_select: bool,
+    pub right_click_paste: bool,
+    pub font_delta: f32,
+    pub compact_padding: bool,
+    pub allow_keyboard: bool,
+    pub show_overlays: bool,
+}
+
+impl TerminalRenderOpts {
+    pub fn from_config(cfg: &TerminalConfig) -> Self {
+        Self {
+            base_font_size: cfg.font_size.clamp(10.0, 24.0),
+            line_height: cfg.line_height.clamp(1.05, 1.60),
+            cursor_style: cfg.cursor_style,
+            copy_on_select: cfg.copy_on_select,
+            right_click_paste: cfg.right_click_paste,
+            font_delta: 0.0,
+            compact_padding: false,
+            allow_keyboard: true,
+            show_overlays: true,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct TerminalOutcome {
     pub copied: bool,
+    pub activated: bool,
     pub error: Option<String>,
 }
 
 pub struct TerminalView {
     cols: u16,
     rows: u16,
-    font_size: f32,
+    zoom_delta: f32,
+    last_base_font: f32,
     scroll_accum: f32,
     last_mouse_cell: Option<(usize, usize)>,
+    pressed_mouse_btns: [bool; 3],
+    pending_resize: Option<(u16, u16, Instant)>,
     search: TermSearchState,
     clipboard: Option<arboard::Clipboard>,
 }
@@ -40,9 +78,12 @@ impl TerminalView {
         Self {
             cols,
             rows,
-            font_size: DEFAULT_FONT_SIZE,
+            zoom_delta: 0.0,
+            last_base_font: DEFAULT_FONT_SIZE,
             scroll_accum: 0.0,
             last_mouse_cell: None,
+            pressed_mouse_btns: [false; 3],
+            pending_resize: None,
             search: TermSearchState::default(),
             clipboard: arboard::Clipboard::new().ok(),
         }
@@ -53,11 +94,13 @@ impl TerminalView {
     }
 
     pub fn zoom_pct(&self) -> u32 {
-        ((self.font_size / DEFAULT_FONT_SIZE) * 100.0).round() as u32
+        let base = self.last_base_font.max(10.0);
+        (((base + self.zoom_delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) / base) * 100.0).round()
+            as u32
     }
 
     pub fn reset_zoom(&mut self) {
-        self.font_size = DEFAULT_FONT_SIZE;
+        self.zoom_delta = 0.0;
     }
 
     pub fn open_search(&mut self) {
@@ -79,6 +122,22 @@ impl TerminalView {
         ui: &mut egui::Ui,
         session: &SshSessionHandle,
         request_focus: bool,
+        cfg: &TerminalConfig,
+    ) -> TerminalOutcome {
+        self.show_with_opts(
+            ui,
+            session,
+            request_focus,
+            TerminalRenderOpts::from_config(cfg),
+        )
+    }
+
+    pub fn show_with_opts(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: &SshSessionHandle,
+        request_focus: bool,
+        opts: TerminalRenderOpts,
     ) -> TerminalOutcome {
         let mut outcome = TerminalOutcome::default();
         let avail = ui.available_size();
@@ -95,16 +154,18 @@ impl TerminalView {
         };
         let response = response.on_hover_cursor(cursor_icon);
 
-        if request_focus
-            || response.clicked()
+        let pointer_activated = response.clicked()
             || response.secondary_clicked()
             || response.drag_started()
-            || (response.hovered() && ui.input(|i| i.pointer.any_pressed()))
-        {
+            || (response.hovered() && ui.input(|i| i.pointer.any_pressed()));
+        if pointer_activated {
+            outcome.activated = true;
+        }
+        if request_focus || pointer_activated {
             response.request_focus();
         }
 
-        let has_focus = response.has_focus();
+        let has_focus = opts.allow_keyboard && response.has_focus();
         if has_focus {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
@@ -120,26 +181,62 @@ impl TerminalView {
             self.handle_zoom_shortcuts(ui);
         }
 
-        let font_id = FontId::monospace(self.font_size);
-        let cell_width = ui.fonts_mut(|f| f.glyph_width(&font_id, 'M')).max(6.0);
-        let cell_height = (self.font_size * LINE_HEIGHT_RATIO).round().max(12.0);
+        self.last_base_font = opts.base_font_size;
+        let effective_font = (opts.base_font_size + self.zoom_delta + opts.font_delta)
+            .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        let line_ratio = if opts.compact_padding {
+            (opts.line_height - 0.05).clamp(1.05, 1.55)
+        } else {
+            opts.line_height
+        };
+        let pad_x = if opts.compact_padding {
+            COMPACT_PADDING_X
+        } else {
+            PADDING_X
+        };
+        let pad_y = if opts.compact_padding {
+            COMPACT_PADDING_Y
+        } else {
+            PADDING_Y
+        };
+
+        let font_id = FontId::monospace(effective_font);
+        let cell_width = ui.fonts_mut(|f| f.glyph_width(&font_id, 'M')).max(5.0);
+        let cell_height = (effective_font * line_ratio).round().max(11.0);
 
         let inner_rect = Rect::from_min_max(
-            Pos2::new(rect.min.x + PADDING_X, rect.min.y + PADDING_Y),
+            Pos2::new(rect.min.x + pad_x, rect.min.y + pad_y),
             Pos2::new(
-                (rect.max.x - PADDING_X).max(rect.min.x + PADDING_X + cell_width),
-                (rect.max.y - PADDING_Y).max(rect.min.y + PADDING_Y + cell_height),
+                (rect.max.x - pad_x).max(rect.min.x + pad_x + cell_width),
+                (rect.max.y - pad_y).max(rect.min.y + pad_y + cell_height),
             ),
         );
 
         let new_cols = (inner_rect.width() / cell_width).floor().max(2.0) as u16;
         let new_rows = (inner_rect.height() / cell_height).floor().max(2.0) as u16;
         if new_cols != self.cols || new_rows != self.rows {
-            self.cols = new_cols;
-            self.rows = new_rows;
-            if let Err(err) = session.resize(new_cols, new_rows) {
-                outcome.error = Some(err);
+            let now = Instant::now();
+            match self.pending_resize {
+                Some((pc, pr, since)) if pc == new_cols && pr == new_rows => {
+                    let elapsed = now.duration_since(since);
+                    if elapsed >= RESIZE_DEBOUNCE {
+                        self.cols = new_cols;
+                        self.rows = new_rows;
+                        self.pending_resize = None;
+                        if let Err(err) = session.resize(new_cols, new_rows) {
+                            outcome.error = Some(err);
+                        }
+                    } else {
+                        ui.ctx().request_repaint_after(RESIZE_DEBOUNCE - elapsed);
+                    }
+                }
+                _ => {
+                    self.pending_resize = Some((new_cols, new_rows, now));
+                    ui.ctx().request_repaint_after(RESIZE_DEBOUNCE);
+                }
             }
+        } else {
+            self.pending_resize = None;
         }
 
         self.handle_mouse(
@@ -148,6 +245,8 @@ impl TerminalView {
             inner_rect,
             cell_width,
             cell_height,
+            opts.copy_on_select,
+            opts.right_click_paste,
             session,
             &mut outcome,
         );
@@ -156,7 +255,14 @@ impl TerminalView {
             self.handle_keyboard(ui, session, &mut outcome);
         }
 
-        let snap = capture_snapshot(session, self.cols, self.rows, has_focus, &self.search);
+        let snap = capture_snapshot(
+            session,
+            self.cols,
+            self.rows,
+            has_focus,
+            opts.cursor_style,
+            &self.search,
+        );
         paint_snapshot(
             ui,
             rect,
@@ -166,11 +272,13 @@ impl TerminalView {
             cell_height,
             self.rows,
             has_focus,
+            opts.cursor_style,
             &snap,
         );
 
-        if show_search_overlay(ui, rect, &mut self.search, session)
-            || show_scroll_bottom_pill(ui, rect, snap.display_offset, session)
+        if opts.show_overlays
+            && (show_search_overlay(ui, rect, &mut self.search, session)
+                || show_scroll_bottom_pill(ui, rect, snap.display_offset, session))
         {
             response.request_focus();
         }
@@ -183,11 +291,11 @@ impl TerminalView {
             if i.consume_key(egui::Modifiers::CTRL, Key::Equals)
                 || i.consume_key(egui::Modifiers::CTRL, Key::Plus)
             {
-                self.font_size = (self.font_size + 1.0).min(MAX_FONT_SIZE);
+                self.zoom_delta = (self.zoom_delta + 1.0).min(12.0);
             } else if i.consume_key(egui::Modifiers::CTRL, Key::Minus) {
-                self.font_size = (self.font_size - 1.0).max(MIN_FONT_SIZE);
+                self.zoom_delta = (self.zoom_delta - 1.0).max(-6.0);
             } else if i.consume_key(egui::Modifiers::CTRL, Key::Num0) {
-                self.font_size = DEFAULT_FONT_SIZE;
+                self.zoom_delta = 0.0;
             }
         });
     }
@@ -200,6 +308,8 @@ impl TerminalView {
         inner_rect: Rect,
         cell_width: f32,
         cell_height: f32,
+        copy_on_select: bool,
+        right_click_paste: bool,
         session: &SshSessionHandle,
         outcome: &mut TerminalOutcome,
     ) {
@@ -209,22 +319,39 @@ impl TerminalView {
         };
         let shift_held = ui.input(|i| i.modifiers.shift);
 
-        if mode.intersects(TermMode::MOUSE_MODE) && !shift_held {
-            self.handle_remote_mouse(
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            if !shift_held {
+                self.handle_remote_mouse(
+                    ui,
+                    response,
+                    inner_rect,
+                    cell_width,
+                    cell_height,
+                    tcols,
+                    trows,
+                    mode,
+                    session,
+                    outcome,
+                );
+                return;
+            }
+            // Shift bypass active: still flush any pending remote button Release events
+            // so the remote TUI never gets stuck with a pressed button.
+            self.flush_remote_mouse_releases(
                 ui,
-                response,
                 inner_rect,
                 cell_width,
                 cell_height,
                 tcols,
                 trows,
-                mode,
+                mode.contains(TermMode::SGR_MOUSE),
                 session,
                 outcome,
             );
-            return;
+        } else {
+            self.last_mouse_cell = None;
+            self.pressed_mouse_btns = [false; 3];
         }
-        self.last_mouse_cell = None;
 
         if response.hovered() {
             let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
@@ -315,7 +442,9 @@ impl TerminalView {
                 sel.update(pt, side);
             }
         } else if response.drag_stopped_by(egui::PointerButton::Primary) {
-            self.copy_selection(session, outcome);
+            if copy_on_select {
+                self.copy_selection(session, outcome);
+            }
         } else if response.triple_clicked_by(egui::PointerButton::Primary)
             && let Some(pos) = pointer_pos
         {
@@ -327,7 +456,9 @@ impl TerminalView {
                 cell_height,
                 SelectionType::Lines,
             );
-            self.copy_selection(session, outcome);
+            if copy_on_select {
+                self.copy_selection(session, outcome);
+            }
         } else if response.double_clicked_by(egui::PointerButton::Primary)
             && let Some(pos) = pointer_pos
         {
@@ -339,13 +470,15 @@ impl TerminalView {
                 cell_height,
                 SelectionType::Semantic,
             );
-            self.copy_selection(session, outcome);
+            if copy_on_select {
+                self.copy_selection(session, outcome);
+            }
         } else if response.clicked_by(egui::PointerButton::Primary) {
             let mut term = lock_term(session.term());
             term.selection = None;
         }
 
-        if response.clicked_by(egui::PointerButton::Secondary) {
+        if right_click_paste && response.clicked_by(egui::PointerButton::Secondary) {
             match self.get_clipboard_text() {
                 Ok(text) if !text.is_empty() => {
                     if let Err(err) = send_paste(session, &text) {
@@ -393,20 +526,25 @@ impl TerminalView {
                 modifiers,
             } = ev
             {
-                if !rect.contains(*pos) {
-                    continue;
-                }
-                let btn = match button {
-                    egui::PointerButton::Primary => MouseBtn::Left,
-                    egui::PointerButton::Middle => MouseBtn::Middle,
-                    egui::PointerButton::Secondary => MouseBtn::Right,
+                let (btn, btn_idx) = match button {
+                    egui::PointerButton::Primary => (MouseBtn::Left, 0),
+                    egui::PointerButton::Middle => (MouseBtn::Middle, 1),
+                    egui::PointerButton::Secondary => (MouseBtn::Right, 2),
                     _ => continue,
                 };
                 let (col, row) = to_cell(*pos);
                 let kind = if *pressed {
+                    if !rect.contains(*pos) {
+                        continue;
+                    }
+                    self.pressed_mouse_btns[btn_idx] = true;
                     self.last_mouse_cell = Some((col, row));
                     MouseEvent::Press(btn)
                 } else {
+                    if !self.pressed_mouse_btns[btn_idx] {
+                        continue;
+                    }
+                    self.pressed_mouse_btns[btn_idx] = false;
                     self.last_mouse_cell = None;
                     MouseEvent::Release(btn)
                 };
@@ -469,6 +607,61 @@ impl TerminalView {
             }
         }
 
+        if !out_bytes.is_empty()
+            && let Err(err) = session.send_bytes(out_bytes)
+        {
+            outcome.error = Some(err);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_remote_mouse_releases(
+        &mut self,
+        ui: &egui::Ui,
+        inner_rect: Rect,
+        cell_width: f32,
+        cell_height: f32,
+        cols: usize,
+        rows: usize,
+        sgr: bool,
+        session: &SshSessionHandle,
+        outcome: &mut TerminalOutcome,
+    ) {
+        if !self.pressed_mouse_btns.iter().any(|&p| p) {
+            return;
+        }
+        let events = ui.input(|i| i.events.clone());
+        let mut out_bytes = Vec::new();
+        for ev in &events {
+            if let egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers,
+            } = ev
+            {
+                let (btn, btn_idx) = match button {
+                    egui::PointerButton::Primary => (MouseBtn::Left, 0),
+                    egui::PointerButton::Middle => (MouseBtn::Middle, 1),
+                    egui::PointerButton::Secondary => (MouseBtn::Right, 2),
+                    _ => continue,
+                };
+                if !self.pressed_mouse_btns[btn_idx] {
+                    continue;
+                }
+                self.pressed_mouse_btns[btn_idx] = false;
+                self.last_mouse_cell = None;
+                let col = (((pos.x - inner_rect.min.x) / cell_width).floor() as isize)
+                    .clamp(0, cols.saturating_sub(1) as isize) as usize;
+                let row = (((pos.y - inner_rect.min.y) / cell_height).floor() as isize)
+                    .clamp(0, rows.saturating_sub(1) as isize) as usize;
+                if let Some(bytes) =
+                    encode_mouse_event(MouseEvent::Release(btn), col, row, *modifiers, sgr)
+                {
+                    out_bytes.extend_from_slice(&bytes);
+                }
+            }
+        }
         if !out_bytes.is_empty()
             && let Err(err) = session.send_bytes(out_bytes)
         {
@@ -558,30 +751,7 @@ impl TerminalView {
                     modifiers,
                     ..
                 } => {
-                    if key == Key::F11
-                        || (modifiers.ctrl
-                            && modifiers.shift
-                            && !modifiers.alt
-                            && matches!(key, Key::F | Key::L))
-                        || (modifiers.ctrl
-                            && !modifiers.alt
-                            && matches!(
-                                key,
-                                Key::Tab
-                                    | Key::W
-                                    | Key::K
-                                    | Key::T
-                                    | Key::Num1
-                                    | Key::Num2
-                                    | Key::Num3
-                                    | Key::Num4
-                                    | Key::Num5
-                                    | Key::Num6
-                                    | Key::Num7
-                                    | Key::Num8
-                                    | Key::Num9
-                            ))
-                    {
+                    if is_global_shortcut_key(key, modifiers) {
                         continue;
                     }
                     if modifiers.shift && !modifiers.ctrl && !modifiers.alt {
@@ -650,6 +820,34 @@ impl TerminalView {
     }
 }
 
+fn is_global_shortcut_key(key: Key, modifiers: egui::Modifiers) -> bool {
+    use egui::Modifiers;
+
+    match key {
+        Key::F11 => modifiers.matches_logically(Modifiers::NONE),
+        Key::G => {
+            modifiers.matches_logically(Modifiers::ALT)
+                || modifiers.matches_logically(Modifiers::CTRL | Modifiers::SHIFT)
+        }
+        Key::F | Key::L => modifiers.matches_logically(Modifiers::CTRL | Modifiers::SHIFT),
+        Key::Comma
+        | Key::K
+        | Key::Tab
+        | Key::W
+        | Key::T
+        | Key::Num1
+        | Key::Num2
+        | Key::Num3
+        | Key::Num4
+        | Key::Num5
+        | Key::Num6
+        | Key::Num7
+        | Key::Num8
+        | Key::Num9 => modifiers.matches_logically(Modifiers::CTRL),
+        _ => false,
+    }
+}
+
 fn send_paste(session: &SshSessionHandle, raw: &str) -> Result<(), String> {
     let bracketed = {
         let mut term = lock_term(session.term());
@@ -683,4 +881,25 @@ fn pos_to_point(
         Side::Right
     };
     (Point::new(Line(row - display_offset), Column(col)), side)
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Key, Modifiers};
+
+    use super::is_global_shortcut_key;
+
+    #[test]
+    fn global_shortcut_filter_matches_app_modifier_rules() {
+        assert!(is_global_shortcut_key(
+            Key::G,
+            Modifiers::ALT | Modifiers::SHIFT
+        ));
+        assert!(is_global_shortcut_key(
+            Key::T,
+            Modifiers::CTRL | Modifiers::ALT
+        ));
+        assert!(!is_global_shortcut_key(Key::F11, Modifiers::CTRL));
+        assert!(is_global_shortcut_key(Key::F11, Modifiers::SHIFT));
+    }
 }

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::config::TransferConfig;
 use crate::echo_buffer::EchoBuffer;
 use crate::ssh_session::{ConnectParams, SessionSnapshot, SessionState, UiCmd};
-use crate::zmodem_util::{ZmodemTrigger, detect_zmodem_trigger};
+use crate::zmodem_util::{ZmodemTrigger, split_sniff_chunk};
 
 #[derive(Clone)]
 pub struct SessionBridge {
@@ -42,14 +43,14 @@ impl SessionBridge {
             .map_err(|err| format!("session worker unavailable: {err}"))
     }
 
-    pub fn send_zmodem_file(
+    pub fn send_zmodem_files(
         &self,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         done: oneshot::Sender<bool>,
     ) -> Result<(), String> {
         self.cmd_tx
             .send(UiCmd::SendZmodemFiles {
-                paths: vec![path],
+                paths,
                 done: Some(done),
             })
             .map_err(|err| format!("session worker unavailable: {err}"))
@@ -72,8 +73,6 @@ impl SessionBridge {
     }
 }
 
-const SNIFF_TAIL_MAX: usize = 16;
-
 pub(crate) struct WorkerCtx {
     pub snapshot_tx: watch::Sender<SessionSnapshot>,
     pub throttle: RepaintThrottle,
@@ -95,29 +94,15 @@ pub(crate) struct ReconnectWait {
 
 pub(crate) fn sniff_and_feed(
     w: &mut WorkerCtx,
-    tail: &mut Vec<u8>,
+    pending: &mut Vec<u8>,
     chunk: &[u8],
 ) -> Option<(ZmodemTrigger, Vec<u8>)> {
-    let mut combined = Vec::with_capacity(tail.len() + chunk.len());
-    combined.extend_from_slice(tail);
-    combined.extend_from_slice(chunk);
-
-    if let Some((trigger, start)) = detect_zmodem_trigger(&combined) {
-        if start > tail.len() {
-            let prefix_len = start - tail.len();
-            process_incoming_bytes(&w.term, &w.echo, &mut w.parser, &chunk[..prefix_len]);
-            w.throttle.notify();
-        }
-        return Some((trigger, combined[start..].to_vec()));
+    let (to_term, trigger) = split_sniff_chunk(pending, chunk);
+    if !to_term.is_empty() {
+        process_incoming_bytes(&w.term, &w.echo, &mut w.parser, &to_term);
+        w.throttle.notify();
     }
-
-    process_incoming_bytes(&w.term, &w.echo, &mut w.parser, chunk);
-    w.throttle.notify();
-
-    let keep_from = combined.len().saturating_sub(SNIFF_TAIL_MAX);
-    tail.clear();
-    tail.extend_from_slice(&combined[keep_from..]);
-    None
+    trigger
 }
 
 pub(crate) fn process_incoming_bytes(
@@ -207,7 +192,15 @@ pub(crate) fn arm_reconnect(
     );
 }
 
-const MIN_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+static REPAINT_INTERVAL_MS: AtomicU64 = AtomicU64::new(16);
+
+pub fn set_repaint_interval_ms(ms: u64) {
+    REPAINT_INTERVAL_MS.store(ms.clamp(16, 100), Ordering::Relaxed);
+}
+
+fn current_repaint_interval() -> Duration {
+    Duration::from_millis(REPAINT_INTERVAL_MS.load(Ordering::Relaxed))
+}
 
 #[derive(Clone)]
 pub struct TermEventProxy {
@@ -286,12 +279,13 @@ impl RepaintThrottle {
 
     pub fn notify(&mut self) {
         let now = Instant::now();
+        let min_interval = current_repaint_interval();
         match self.last_repaint {
-            Some(last) if now.duration_since(last) < MIN_REPAINT_INTERVAL => {
+            Some(last) if now.duration_since(last) < min_interval => {
                 if !self.scheduled {
                     self.scheduled = true;
                     self.ctx
-                        .request_repaint_after(MIN_REPAINT_INTERVAL - now.duration_since(last));
+                        .request_repaint_after(min_interval - now.duration_since(last));
                 }
             }
             _ => {
@@ -412,33 +406,45 @@ async fn open_ssh_connection(params: &ConnectParams) -> Result<ActiveConnection,
     .map_err(|err| format!("connect {}:{} failed: {err}", params.host, params.port))?;
 
     let mut authenticated = false;
+    let mut key_error: Option<String> = None;
     let key_path = params.identity_file.trim();
     if !key_path.is_empty() {
-        let key = russh::keys::load_secret_key(key_path, None)
-            .map_err(|err| format!("load SSH key {key_path} failed: {err}"))?;
-        let hash_alg = handle
-            .best_supported_rsa_hash()
-            .await
-            .map_err(|err| format!("negotiate key hash failed: {err}"))?
-            .flatten();
-        let pk = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
-        let key_res = handle
-            .authenticate_publickey(&params.username, pk)
-            .await
-            .map_err(|err| format!("publickey auth error: {err}"))?;
-        authenticated = key_res.success();
+        match russh::keys::load_secret_key(key_path, None) {
+            Ok(key) => match handle.best_supported_rsa_hash().await {
+                Ok(hash_alg) => {
+                    let pk =
+                        russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg.flatten());
+                    match handle.authenticate_publickey(&params.username, pk).await {
+                        Ok(res) => authenticated = res.success(),
+                        Err(err) => key_error = Some(format!("publickey auth error: {err}")),
+                    }
+                }
+                Err(err) => key_error = Some(format!("negotiate key hash failed: {err}")),
+            },
+            Err(err) => key_error = Some(format!("load SSH key {key_path} failed: {err}")),
+        }
     }
 
     if !authenticated {
-        let auth_res = handle
+        match handle
             .authenticate_password(&params.username, &params.password)
             .await
-            .map_err(|err| format!("auth error: {err}"))?;
-        authenticated = auth_res.success();
+        {
+            Ok(auth_res) => authenticated = auth_res.success(),
+            Err(err) => {
+                return Err(match key_error {
+                    Some(ke) => format!("{ke}; password auth error: {err}"),
+                    None => format!("auth error: {err}"),
+                });
+            }
+        }
     }
 
     if !authenticated {
-        return Err(format!("authentication rejected for {}", params.username));
+        return Err(match key_error {
+            Some(ke) => format!("{ke}; password rejected for {}", params.username),
+            None => format!("authentication rejected for {}", params.username),
+        });
     }
 
     let channel = handle

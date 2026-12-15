@@ -84,6 +84,138 @@ pub fn paint_chevron_down(p: &egui::Painter, c: Pos2, color: Color32) {
     );
 }
 
+pub fn paint_chevron_left(p: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    p.line_segment(
+        [Pos2::new(c.x + 1.6, c.y - 3.2), Pos2::new(c.x - 1.6, c.y)],
+        s,
+    );
+    p.line_segment(
+        [Pos2::new(c.x - 1.6, c.y), Pos2::new(c.x + 1.6, c.y + 3.2)],
+        s,
+    );
+}
+
+pub fn paint_chevron_right(p: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    p.line_segment(
+        [Pos2::new(c.x - 1.6, c.y - 3.2), Pos2::new(c.x + 1.6, c.y)],
+        s,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + 1.6, c.y), Pos2::new(c.x - 1.6, c.y + 3.2)],
+        s,
+    );
+}
+
+pub fn paint_grid(p: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.15, color);
+    let cell = 4.6_f32;
+    let gap = 2.0_f32;
+    let half = cell * 0.5 + gap * 0.5;
+    for dx in [-half, half] {
+        for dy in [-half, half] {
+            let r = Rect::from_center_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(cell));
+            p.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Inside);
+        }
+    }
+}
+
+pub fn paint_expand(p: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    let d = 3.6_f32;
+    // Top-right arrow
+    p.line_segment(
+        [Pos2::new(c.x + 0.5, c.y - d), Pos2::new(c.x + d, c.y - d)],
+        s,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x + d, c.y - 0.5)],
+        s,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x + 0.6, c.y - 0.6)],
+        s,
+    );
+    // Bottom-left arrow
+    p.line_segment(
+        [Pos2::new(c.x - 0.5, c.y + d), Pos2::new(c.x - d, c.y + d)],
+        s,
+    );
+    p.line_segment(
+        [Pos2::new(c.x - d, c.y + d), Pos2::new(c.x - d, c.y + 0.5)],
+        s,
+    );
+    p.line_segment(
+        [Pos2::new(c.x - d, c.y + d), Pos2::new(c.x - 0.6, c.y + 0.6)],
+        s,
+    );
+}
+
+pub fn paint_transfer(p: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.25, color);
+    // Up arrow left
+    p.line_segment(
+        [
+            Pos2::new(c.x - 2.6, c.y + 4.0),
+            Pos2::new(c.x - 2.6, c.y - 4.0),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x - 4.8, c.y - 1.8),
+            Pos2::new(c.x - 2.6, c.y - 4.0),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x - 0.4, c.y - 1.8),
+            Pos2::new(c.x - 2.6, c.y - 4.0),
+        ],
+        s,
+    );
+    // Down arrow right
+    p.line_segment(
+        [
+            Pos2::new(c.x + 2.6, c.y - 4.0),
+            Pos2::new(c.x + 2.6, c.y + 4.0),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x + 0.4, c.y + 1.8),
+            Pos2::new(c.x + 2.6, c.y + 4.0),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x + 4.8, c.y + 1.8),
+            Pos2::new(c.x + 2.6, c.y + 4.0),
+        ],
+        s,
+    );
+}
+
+pub fn paint_keyboard(p: &egui::Painter, c: Pos2, color: Color32) {
+    let r = Rect::from_center_size(c, Vec2::new(13.0, 9.0));
+    let s = Stroke::new(1.15, color);
+    p.rect_stroke(r, CornerRadius::same(2), s, StrokeKind::Inside);
+    for dx in [-3.4, -1.1, 1.1, 3.4] {
+        p.circle_filled(Pos2::new(c.x + dx, c.y - 1.4), 0.75, color);
+    }
+    p.line_segment(
+        [
+            Pos2::new(c.x - 3.2, c.y + 1.8),
+            Pos2::new(c.x + 3.2, c.y + 1.8),
+        ],
+        s,
+    );
+}
+
 pub fn paint_dots_h(p: &egui::Painter, c: Pos2, color: Color32) {
     for dx in [-3.6, 0.0, 3.6] {
         p.circle_filled(Pos2::new(c.x + dx, c.y), 1.15, color);

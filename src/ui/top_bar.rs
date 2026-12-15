@@ -6,11 +6,11 @@ use eframe::egui::{
 use crate::config::{AppConfig, is_short_code_input, short_code_hint};
 use crate::ssh_session::SessionState;
 use crate::ui::icons::{
-    icon_btn, paint_arrow_right, paint_chevron_down, paint_chevron_up, paint_clock, paint_cross,
-    paint_plus, paint_sidebar, paint_sliders, paint_terminal_badge,
+    icon_btn, paint_arrow_right, paint_chevron_down, paint_chevron_left, paint_chevron_right,
+    paint_chevron_up, paint_clock, paint_cross, paint_grid, paint_plus, paint_sidebar,
+    paint_sliders, paint_terminal_badge,
 };
-pub use crate::ui::settings_popover::ConfigDraft;
-use crate::ui::settings_popover::show_settings_popover;
+pub use crate::ui::settings_view::ConfigDraft;
 use crate::ui::terminal::BG_CANVAS;
 use crate::ui::widgets::{
     BORDER_SUBTLE, DANGER_BG, hairline_v, input_frame, menu_item, popover_frame, pulse_alpha,
@@ -51,8 +51,10 @@ pub enum TopBarAction {
     ClearTab(usize),
     MoveTab(usize, i32),
     NewTab,
+    ToggleViewMode,
+    StepGridPage(i32),
     ToggleCmdPanel,
-    SaveConfig(AppConfig),
+    ToggleSettings,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -63,14 +65,14 @@ pub fn show_top_bar(
     focus_target_input: &mut bool,
     history: &[String],
     tabs: &[TabVisual],
+    grid_mode: bool,
+    grid_page: Option<(usize, usize)>,
     cmd_panel_open: bool,
+    config_open: bool,
     history_open: &mut bool,
-    config_open: &mut bool,
-    config_draft: &mut ConfigDraft,
 ) -> TopBarAction {
     let mut action = TopBarAction::None;
     let mut input_anchor = Pos2::ZERO;
-    let mut gear_anchor = Pos2::ZERO;
 
     let is_maximized = is_window_maximized(ui.ctx());
 
@@ -184,7 +186,6 @@ pub fn show_top_bar(
                                 .clicked()
                             {
                                 *history_open = !*history_open;
-                                *config_open = false;
                             }
                         });
                     });
@@ -194,7 +195,8 @@ pub fn show_top_bar(
                 hairline_v(ui, 16.0);
                 ui.add_space(2.0);
 
-                let tabs_max_w = (ui.available_width() - 252.0).max(80.0);
+                let right_reserve = if grid_page.is_some() { 354.0 } else { 282.0 };
+                let tabs_max_w = (ui.available_width() - right_reserve).max(80.0);
                 let tab_count = tabs.len();
                 ScrollArea::horizontal()
                     .id_salt("takt_tab_scroll")
@@ -235,22 +237,19 @@ pub fn show_top_bar(
                     hairline_v(ui, 16.0);
                     ui.add_space(4.0);
 
-                    let gear_resp = icon_btn(
+                    if icon_btn(
                         ui,
                         Vec2::new(26.0, 24.0),
-                        *config_open,
+                        config_open,
                         TEXT_MUTED,
                         COLOR_CYAN,
                         paint_sliders,
                     )
-                    .on_hover_text("连接与传输设置");
-                    gear_anchor = gear_resp.rect.right_bottom() + Vec2::new(-356.0, 7.0);
-                    if gear_resp.clicked() {
-                        *config_open = !*config_open;
+                    .on_hover_text("设置 (Ctrl+,)")
+                    .clicked()
+                    {
                         *history_open = false;
-                        if *config_open {
-                            *config_draft = ConfigDraft::from_config(config);
-                        }
+                        action = TopBarAction::ToggleSettings;
                     }
 
                     if icon_btn(
@@ -265,6 +264,67 @@ pub fn show_top_bar(
                     .clicked()
                     {
                         action = TopBarAction::ToggleCmdPanel;
+                    }
+
+                    let grid_tip = if grid_mode {
+                        "切回单标签视图 (Alt+G / Ctrl+Shift+G)"
+                    } else {
+                        "切换网格平铺视图 (Alt+G / Ctrl+Shift+G)"
+                    };
+                    if icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        grid_mode,
+                        TEXT_MUTED,
+                        COLOR_CYAN,
+                        paint_grid,
+                    )
+                    .on_hover_text(grid_tip)
+                    .clicked()
+                    {
+                        action = TopBarAction::ToggleViewMode;
+                    }
+
+                    if let Some((cur_page, total_pages)) = grid_page {
+                        ui.add_space(2.0);
+                        if icon_btn(
+                            ui,
+                            Vec2::new(18.0, 22.0),
+                            false,
+                            if cur_page + 1 < total_pages {
+                                TEXT_MUTED
+                            } else {
+                                COLOR_IDLE
+                            },
+                            TEXT_PRIMARY,
+                            paint_chevron_right,
+                        )
+                        .on_hover_text("下一页")
+                        .clicked()
+                            && cur_page + 1 < total_pages
+                        {
+                            action = TopBarAction::StepGridPage(1);
+                        }
+                        ui.label(
+                            RichText::new(format!("{}/{}", cur_page + 1, total_pages))
+                                .color(TEXT_MUTED)
+                                .monospace()
+                                .size(11.0),
+                        );
+                        if icon_btn(
+                            ui,
+                            Vec2::new(18.0, 22.0),
+                            false,
+                            if cur_page > 0 { TEXT_MUTED } else { COLOR_IDLE },
+                            TEXT_PRIMARY,
+                            paint_chevron_left,
+                        )
+                        .on_hover_text("上一页")
+                        .clicked()
+                            && cur_page > 0
+                        {
+                            action = TopBarAction::StepGridPage(-1);
+                        }
                     }
 
                     ui.add_space(4.0);
@@ -291,13 +351,6 @@ pub fn show_top_bar(
         }
     } else if history.is_empty() {
         *history_open = false;
-    }
-
-    if *config_open
-        && let Some(new_cfg) =
-            show_settings_popover(ui.ctx(), gear_anchor, config_draft, config_open)
-    {
-        action = TopBarAction::SaveConfig(new_cfg);
     }
 
     action
@@ -454,7 +507,7 @@ fn show_tab_pill(ui: &mut egui::Ui, idx: usize, tab: &TabVisual, tab_count: usiz
     action
 }
 
-fn tab_dot_color(state: &SessionState, has_target: bool) -> Color32 {
+pub fn tab_dot_color(state: &SessionState, has_target: bool) -> Color32 {
     match state {
         SessionState::Connected => COLOR_ONLINE,
         SessionState::Connecting | SessionState::Reconnecting { .. } => COLOR_CONNECTING,

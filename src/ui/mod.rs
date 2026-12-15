@@ -1,9 +1,10 @@
 pub mod app;
 pub mod cmd_editor;
 pub mod cmd_panel;
+pub mod grid_view;
 pub mod icons;
 pub mod session_actions;
-pub mod settings_popover;
+pub mod settings_view;
 pub mod status_bar;
 pub mod term_codec;
 pub mod term_render;

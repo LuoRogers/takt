@@ -18,6 +18,19 @@ auto_reconnect = true
 reconnect_interval_secs = 3
 login_script = ""
 
+[terminal]
+font_size = 14.0
+line_height = 1.25
+cursor_style = "block"
+copy_on_select = true
+right_click_paste = true
+
+[grid]
+gap_px = 2.0
+compact_font_delta = 1.8
+refresh_hz = 25
+show_add_slot = true
+
 [transfer]
 sz_download_dir = "workspace/downloads"
 batch_firmware = ""
@@ -29,7 +42,93 @@ pub struct AppConfig {
     #[serde(default)]
     pub connection: ConnectionConfig,
     #[serde(default)]
+    pub terminal: TerminalConfig,
+    #[serde(default)]
+    pub grid: GridConfig,
+    #[serde(default)]
     pub transfer: TransferConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TerminalConfig {
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_line_height")]
+    pub line_height: f32,
+    #[serde(default)]
+    pub cursor_style: CursorStyle,
+    #[serde(default = "default_true")]
+    pub copy_on_select: bool,
+    #[serde(default = "default_true")]
+    pub right_click_paste: bool,
+}
+
+fn default_font_size() -> f32 {
+    14.0
+}
+
+fn default_line_height() -> f32 {
+    1.25
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            font_size: default_font_size(),
+            line_height: default_line_height(),
+            cursor_style: CursorStyle::Block,
+            copy_on_select: true,
+            right_click_paste: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GridConfig {
+    #[serde(default = "default_grid_gap")]
+    pub gap_px: f32,
+    #[serde(default = "default_compact_font_delta")]
+    pub compact_font_delta: f32,
+    #[serde(default = "default_grid_refresh_hz")]
+    pub refresh_hz: u64,
+    #[serde(default = "default_true")]
+    pub show_add_slot: bool,
+}
+
+fn default_grid_gap() -> f32 {
+    2.0
+}
+
+fn default_compact_font_delta() -> f32 {
+    1.8
+}
+
+fn default_grid_refresh_hz() -> u64 {
+    25
+}
+
+impl Default for GridConfig {
+    fn default() -> Self {
+        Self {
+            gap_px: default_grid_gap(),
+            compact_font_delta: default_compact_font_delta(),
+            refresh_hz: default_grid_refresh_hz(),
+            show_add_slot: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,8 +232,15 @@ pub fn load_or_init(path: &Path) -> Result<AppConfig, String> {
 
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    toml::from_str::<AppConfig>(&raw)
-        .map_err(|err| format!("failed to parse {}: {err}", path.display()))
+    let cfg = toml::from_str::<AppConfig>(&raw)
+        .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
+    if cfg.connection.default_port == 0 {
+        return Err(format!(
+            "invalid connection.default_port = 0 in {} (must be 1..=65535)",
+            path.display()
+        ));
+    }
+    Ok(cfg)
 }
 
 pub fn save(path: &Path, config: &AppConfig) -> Result<(), String> {
@@ -234,7 +340,12 @@ pub fn resolve_target(
             }
             (h.trim(), parsed_port)
         }
-        None => (host_and_port, default_port),
+        None => {
+            if default_port == 0 {
+                return Err("port must be 1..=65535".to_string());
+            }
+            (host_and_port, default_port)
+        }
     };
 
     if host_part.is_empty() {

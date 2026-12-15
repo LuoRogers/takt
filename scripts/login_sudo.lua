@@ -1,21 +1,22 @@
--- Auto-elevate to root after SSH login/reconnect.
-ui.status("Waiting shell prompt...")
+-- 登录后自动 sudo su 提权至 root（配合「设置 -> 连接配置 -> 登录脚本」使用）
+ui.status("检查 root 权限...")
 term.mark()
 term.send_line("sudo su")
 
-local hit = term.wait_for("[Pp]assword|#", 5000)
-if not hit then
-    ui.status("No sudo prompt")
+local idx = term.expect({ "[Pp]assword", "#" }, 5000)
+if not idx then
+    ui.status("未检测到 sudo 提示")
     return
 end
 
-if not string.find(hit, "#") then
+if idx == 1 then
     local pw = config.get("password") or ""
+    term.mark()
     term.send_line(pw)
-    local root_prompt = term.wait_for("#", 5000)
-    if not root_prompt then
-        error("sudo su failed")
+    local ok = term.wait_for("#", 5000)
+    if not ok then
+        error("sudo su 密码校验失败")
     end
 end
 
-ui.status("Root ready")
+ui.status("Root 就绪")

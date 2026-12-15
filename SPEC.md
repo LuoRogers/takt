@@ -59,15 +59,15 @@
 
 ### 3.5 无头 Lua 自动化引擎（`mlua`）
 - 终端回显流做旁路镜像，剥离 ANSI 转义码后进入环形文本缓冲区，专供 `wait_for` 尾部正则匹配。
-- 宿主 API（仅暴露最小原子集合，绝不开放 GUI 绘制）：
-  - `term.send(str)` / `term.send_line(str)` / `term.wait_for(regex, timeout_ms)` / `term.mark()` / `term.sleep(ms)`
-  - `xfer.rz_file(local_path)` / `xfer.sz_save(save_name)`
-  - `session.ip()` / `session.wait_reconnect(timeout_ms)`
-  - `config.get(key)`
-  - `record.append_csv(path, dedup_key, cols_table)`（自动带时间戳并按 key 去重追加 CSV）
-  - `clipboard.set(str)`
+- 宿主 API（正交原子集合，绝不开放 GUI 绘制）：
+  - `term.exec(cmd, timeout_ms?)` / `term.expect(patterns, timeout_ms)` / `term.send(str)` / `term.send_line(str)` / `term.ctrl_c()` / `term.wait_for(regex, timeout_ms)` / `term.mark()` / `term.read()` / `term.sleep(ms)`
+  - `fs.read` / `fs.write` / `fs.append` / `fs.append_unique` / `fs.exists` / `fs.list` / `fs.mkdir` / `fs.remove`（本地文件操作；写入 API 在进程内串行执行，`fs.append_unique` 按简单 CSV 第 2 列精确去重）
+  - `re.match` / `re.find_all` / `re.replace`（Rust 正则引擎）
+  - `xfer.rz_file(local_path)` / `xfer.rz_files(paths)` / `xfer.sz_save(save_name?)`
+  - `session.ip()` / `session.port()` / `session.user()` / `session.target()` / `session.is_connected()` / `session.wait_reconnect(timeout_ms)`
+  - `config.get(key)` / `config.all()`（完整配置含明文密码）、`clipboard.set(str)` / `clipboard.get()`、`time.now(fmt?)` / `time.unix()`
   - `ui.status(msg)` / `ui.confirm(msg)`
-- **工业级急停**：所有异步宿主函数统一监听 `CancellationToken`，同时对 Lua VM 挂载 `set_hook` 指令计数钩子，确保死循环和阻塞等待都能毫秒级强杀。
+- **Lua 脚本取消**：所有异步宿主函数统一监听项目内的 `CancelSignal`，同时对 Lua VM 挂载 `set_hook` 指令计数钩子，以便终止死循环和阻塞等待。
 
 ## 4. 模块与配置结构
 ```text

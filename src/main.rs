@@ -23,6 +23,8 @@ use crate::ui::app::{BG_BAR, BG_HOVER, TaktApp};
 use crate::ui::terminal::BG_CANVAS;
 
 fn main() -> eframe::Result {
+    ensure_portable_cwd();
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -237,3 +239,15 @@ fn apply_win11_dark_titlebar(cc: &eframe::CreationContext<'_>) {
 
 #[cfg(not(target_os = "windows"))]
 fn apply_win11_dark_titlebar(_cc: &eframe::CreationContext<'_>) {}
+
+fn ensure_portable_cwd() {
+    if cfg!(debug_assertions) || std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Err(err) = std::env::set_current_dir(dir)
+    {
+        eprintln!("failed to switch working dir to {}: {err}", dir.display());
+    }
+}

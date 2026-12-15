@@ -1,11 +1,23 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-static CSV_LOCK: Mutex<()> = Mutex::new(());
+use chrono::Local;
+use eframe::egui;
+use mlua::{Lua, MultiValue, Table, Value};
+use regex::Regex;
+use tokio::sync::{oneshot, watch};
+
+use crate::config::{AppConfig, IP_HISTORY_CSV_PATH};
+use crate::echo_buffer::CancelSignal;
+use crate::lua_runner::{ConfirmSlot, LuaUiState, PendingConfirm};
+use crate::ssh_session::{SessionBridge, SessionState};
+
+static FS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static EXEC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TransferCancelGuard {
     bridge: SessionBridge,
@@ -22,17 +34,6 @@ impl Drop for TransferCancelGuard {
     }
 }
 
-use chrono::Local;
-use eframe::egui;
-use mlua::{Lua, MultiValue, Table, Value};
-use regex::Regex;
-use tokio::sync::{oneshot, watch};
-
-use crate::config::AppConfig;
-use crate::echo_buffer::CancelSignal;
-use crate::lua_runner::{ConfirmSlot, LuaUiState, PendingConfirm};
-use crate::ssh_session::{SessionBridge, SessionState};
-
 #[derive(Clone)]
 pub(crate) struct HostContext {
     pub bridge: SessionBridge,
@@ -48,11 +49,13 @@ pub(crate) struct HostContext {
 
 pub(crate) fn register_host_apis(lua: &Lua, ctx: HostContext) -> mlua::Result<()> {
     register_term_api(lua, &ctx)?;
+    register_fs_api(lua, &ctx)?;
+    register_re_api(lua)?;
     register_xfer_api(lua, &ctx)?;
     register_session_api(lua, &ctx)?;
     register_config_api(lua, &ctx)?;
-    register_record_api(lua, &ctx)?;
     register_clipboard_api(lua)?;
+    register_time_api(lua)?;
     register_ui_api(lua, &ctx)?;
     Ok(())
 }
@@ -79,6 +82,12 @@ fn register_term_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
         })?,
     )?;
 
+    let b = ctx.bridge.clone();
+    tbl.set(
+        "ctrl_c",
+        lua.create_function(move |_, ()| b.send_bytes(vec![0x03]).map_err(mlua::Error::runtime))?,
+    )?;
+
     let echo = ctx.bridge.echo();
     tbl.set(
         "mark",
@@ -86,6 +95,12 @@ fn register_term_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
             echo.mark();
             Ok(())
         })?,
+    )?;
+
+    let echo = ctx.bridge.echo();
+    tbl.set(
+        "read",
+        lua.create_function(move |_, ()| Ok(echo.read_since_mark()))?,
     )?;
 
     let echo = ctx.bridge.echo();
@@ -115,6 +130,82 @@ fn register_term_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
         })?,
     )?;
 
+    let echo = ctx.bridge.echo();
+    let cancel = ctx.cancel.clone();
+    tbl.set(
+        "expect",
+        lua.create_async_function(move |lua, (patterns_tbl, timeout_ms): (Table, u64)| {
+            let echo = Arc::clone(&echo);
+            let cancel = cancel.clone();
+            let parsed: mlua::Result<Vec<String>> =
+                patterns_tbl.sequence_values::<String>().collect();
+            async move {
+                let raw_patterns = parsed?;
+                if raw_patterns.is_empty() {
+                    return Err(mlua::Error::runtime(
+                        "term.expect requires at least 1 pattern",
+                    ));
+                }
+                let mut compiled = Vec::with_capacity(raw_patterns.len());
+                for pat in raw_patterns {
+                    let re = Regex::new(&pat)
+                        .map_err(|err| mlua::Error::runtime(format!("invalid regex: {err}")))?;
+                    compiled.push(re);
+                }
+                let hit = echo
+                    .wait_for_any(&compiled, Duration::from_millis(timeout_ms), &cancel)
+                    .await
+                    .map_err(mlua::Error::runtime)?;
+                let Some((idx, m)) = hit else {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                };
+                let mut vals = Vec::with_capacity(2 + m.groups.len());
+                vals.push(Value::Integer((idx + 1) as i64));
+                vals.push(Value::String(lua.create_string(&m.full)?));
+                for g in m.groups {
+                    vals.push(Value::String(lua.create_string(&g)?));
+                }
+                Ok(MultiValue::from_vec(vals))
+            }
+        })?,
+    )?;
+
+    let b = ctx.bridge.clone();
+    let echo = ctx.bridge.echo();
+    let cancel = ctx.cancel.clone();
+    tbl.set(
+        "exec",
+        lua.create_async_function(move |lua, (cmd, timeout_ms): (String, Option<u64>)| {
+            let b = b.clone();
+            let echo = Arc::clone(&echo);
+            let cancel = cancel.clone();
+            async move {
+                let seq = EXEC_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tok = format!("T{seq}");
+                let (wire_cmd, re) = build_exec_command(&cmd, &tok);
+                echo.mark();
+                b.send_bytes(wire_cmd.into_bytes())
+                    .map_err(mlua::Error::runtime)?;
+                let timeout = Duration::from_millis(timeout_ms.unwrap_or(15_000));
+                let matched = echo
+                    .wait_for(&re, timeout, &cancel)
+                    .await
+                    .map_err(mlua::Error::runtime)?;
+                let Some(m) = matched else {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil, Value::Nil]));
+                };
+                let body = m.groups.first().map(String::as_str).unwrap_or("");
+                let code_str = m.groups.get(1).map(String::as_str).unwrap_or("0");
+                let exit_code = code_str.parse::<i64>().unwrap_or(-1);
+                let clean = clean_exec_output(body);
+                Ok(MultiValue::from_vec(vec![
+                    Value::String(lua.create_string(&clean)?),
+                    Value::Integer(exit_code),
+                ]))
+            }
+        })?,
+    )?;
+
     let cancel = ctx.cancel.clone();
     tbl.set(
         "sleep",
@@ -132,6 +223,179 @@ fn register_term_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     lua.globals().set("term", tbl)
 }
 
+fn register_fs_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
+    let tbl = lua.create_table()?;
+
+    tbl.set(
+        "read",
+        lua.create_function(|lua, raw_path: String| {
+            let path = resolve_fs_path(&raw_path)?;
+            if !path.exists() {
+                return Ok(Value::Nil);
+            }
+            let content = fs::read_to_string(&path).map_err(|err| {
+                mlua::Error::runtime(format!("fs.read {} failed: {err}", path.display()))
+            })?;
+            Ok(Value::String(lua.create_string(&content)?))
+        })?,
+    )?;
+
+    let dirty = Arc::clone(&ctx.history_dirty);
+    let egui_ctx = ctx.egui_ctx.clone();
+    tbl.set(
+        "write",
+        lua.create_function(move |_, (raw_path, content): (String, String)| {
+            let path = resolve_fs_path(&raw_path)?;
+            fs_write_locked(&path, &content).map_err(mlua::Error::runtime)?;
+            if is_ip_history_path(&raw_path, &path) {
+                dirty.store(true, Ordering::Release);
+                egui_ctx.request_repaint();
+            }
+            Ok(())
+        })?,
+    )?;
+
+    let dirty = Arc::clone(&ctx.history_dirty);
+    let egui_ctx = ctx.egui_ctx.clone();
+    tbl.set(
+        "append",
+        lua.create_function(move |_, (raw_path, content): (String, String)| {
+            let path = resolve_fs_path(&raw_path)?;
+            fs_append_locked(&path, &content).map_err(mlua::Error::runtime)?;
+            if is_ip_history_path(&raw_path, &path) {
+                dirty.store(true, Ordering::Release);
+                egui_ctx.request_repaint();
+            }
+            Ok(())
+        })?,
+    )?;
+
+    let dirty = Arc::clone(&ctx.history_dirty);
+    let egui_ctx = ctx.egui_ctx.clone();
+    tbl.set(
+        "append_unique",
+        lua.create_function(move |_, (raw_path, key, line): (String, String, String)| {
+            let path = resolve_fs_path(&raw_path)?;
+            let added =
+                fs_append_unique_locked(&path, &key, &line).map_err(mlua::Error::runtime)?;
+            if added && is_ip_history_path(&raw_path, &path) {
+                dirty.store(true, Ordering::Release);
+                egui_ctx.request_repaint();
+            }
+            Ok(added)
+        })?,
+    )?;
+
+    tbl.set(
+        "exists",
+        lua.create_function(|_, raw_path: String| {
+            let path = resolve_fs_path(&raw_path)?;
+            Ok(path.exists())
+        })?,
+    )?;
+
+    tbl.set(
+        "list",
+        lua.create_function(|lua, raw_dir: String| {
+            let dir = resolve_fs_path(&raw_dir)?;
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&dir).map_err(|err| {
+                mlua::Error::runtime(format!("fs.list {} failed: {err}", dir.display()))
+            })? {
+                let entry = entry.map_err(|err| mlua::Error::runtime(err.to_string()))?;
+                if let Some(name) = entry.file_name().to_str() {
+                    names.push(name.to_string());
+                }
+            }
+            names.sort();
+            let list = lua.create_table()?;
+            for (i, name) in names.into_iter().enumerate() {
+                list.set(i + 1, name)?;
+            }
+            Ok(list)
+        })?,
+    )?;
+
+    tbl.set(
+        "mkdir",
+        lua.create_function(|_, raw_dir: String| {
+            let dir = resolve_fs_path(&raw_dir)?;
+            fs::create_dir_all(&dir).map_err(|err| {
+                mlua::Error::runtime(format!("fs.mkdir {} failed: {err}", dir.display()))
+            })
+        })?,
+    )?;
+
+    tbl.set(
+        "remove",
+        lua.create_function(|_, raw_path: String| {
+            let path = resolve_fs_path(&raw_path)?;
+            if !path.exists() {
+                return Ok(false);
+            }
+            fs::remove_file(&path).map_err(|err| {
+                mlua::Error::runtime(format!("fs.remove {} failed: {err}", path.display()))
+            })?;
+            Ok(true)
+        })?,
+    )?;
+
+    lua.globals().set("fs", tbl)
+}
+
+fn register_re_api(lua: &Lua) -> mlua::Result<()> {
+    let tbl = lua.create_table()?;
+
+    tbl.set(
+        "match",
+        lua.create_function(|lua, (pattern, text): (String, String)| {
+            let re = Regex::new(&pattern)
+                .map_err(|err| mlua::Error::runtime(format!("invalid regex: {err}")))?;
+            let Some(caps) = re.captures(&text) else {
+                return Ok(MultiValue::from_vec(vec![Value::Nil]));
+            };
+            let mut vals = Vec::with_capacity(caps.len());
+            for i in 0..caps.len() {
+                let s = caps.get(i).map(|m| m.as_str()).unwrap_or("");
+                vals.push(Value::String(lua.create_string(s)?));
+            }
+            Ok(MultiValue::from_vec(vals))
+        })?,
+    )?;
+
+    tbl.set(
+        "find_all",
+        lua.create_function(|lua, (pattern, text): (String, String)| {
+            let re = Regex::new(&pattern)
+                .map_err(|err| mlua::Error::runtime(format!("invalid regex: {err}")))?;
+            let out = lua.create_table()?;
+            let has_group = re.captures_len() > 1;
+            for (i, caps) in re.captures_iter(&text).enumerate() {
+                let s = if has_group {
+                    caps.get(1).or_else(|| caps.get(0))
+                } else {
+                    caps.get(0)
+                }
+                .map(|m| m.as_str())
+                .unwrap_or("");
+                out.set(i + 1, s)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+
+    tbl.set(
+        "replace",
+        lua.create_function(|_, (pattern, text, rep): (String, String, String)| {
+            let re = Regex::new(&pattern)
+                .map_err(|err| mlua::Error::runtime(format!("invalid regex: {err}")))?;
+            Ok(re.replace_all(&text, rep.as_str()).into_owned())
+        })?,
+    )?;
+
+    lua.globals().set("re", tbl)
+}
+
 fn register_xfer_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     let tbl = lua.create_table()?;
 
@@ -142,21 +406,29 @@ fn register_xfer_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
         lua.create_async_function(move |_, local_path: String| {
             let b = b.clone();
             let cancel = cancel.clone();
+            async move { await_zmodem_send(b, vec![PathBuf::from(local_path)], cancel).await }
+        })?,
+    )?;
+
+    let b = ctx.bridge.clone();
+    let cancel = ctx.cancel.clone();
+    tbl.set(
+        "rz_files",
+        lua.create_async_function(move |_, paths_tbl: Table| {
+            let b = b.clone();
+            let cancel = cancel.clone();
+            let parsed: mlua::Result<Vec<PathBuf>> = paths_tbl
+                .sequence_values::<String>()
+                .map(|r| r.map(PathBuf::from))
+                .collect();
             async move {
-                let (tx, rx) = oneshot::channel();
-                b.send_zmodem_file(PathBuf::from(local_path), tx)
-                    .map_err(mlua::Error::runtime)?;
-                let mut guard = TransferCancelGuard {
-                    bridge: b,
-                    armed: true,
-                };
-                tokio::select! {
-                    () = cancel.cancelled() => Err(mlua::Error::runtime("aborted")),
-                    res = rx => {
-                        guard.armed = false;
-                        Ok(res.unwrap_or(false))
-                    }
+                let paths = parsed?;
+                if paths.is_empty() {
+                    return Err(mlua::Error::runtime(
+                        "xfer.rz_files requires at least 1 path",
+                    ));
                 }
+                await_zmodem_send(b, paths, cancel).await
             }
         })?,
     )?;
@@ -190,6 +462,27 @@ fn register_xfer_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     lua.globals().set("xfer", tbl)
 }
 
+async fn await_zmodem_send(
+    b: SessionBridge,
+    paths: Vec<PathBuf>,
+    cancel: CancelSignal,
+) -> mlua::Result<bool> {
+    let (tx, rx) = oneshot::channel();
+    b.send_zmodem_files(paths, tx)
+        .map_err(mlua::Error::runtime)?;
+    let mut guard = TransferCancelGuard {
+        bridge: b,
+        armed: true,
+    };
+    tokio::select! {
+        () = cancel.cancelled() => Err(mlua::Error::runtime("aborted")),
+        res = rx => {
+            guard.armed = false;
+            Ok(res.unwrap_or(false))
+        }
+    }
+}
+
 fn register_session_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     let tbl = lua.create_table()?;
 
@@ -205,6 +498,39 @@ fn register_session_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
                 .unwrap_or_default();
             Ok(ip)
         })?,
+    )?;
+
+    let b = ctx.bridge.clone();
+    tbl.set(
+        "port",
+        lua.create_function(move |_, ()| {
+            let snap = b.snapshot();
+            let port = snap
+                .target
+                .as_deref()
+                .and_then(|t| t.rsplit_once(':'))
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .unwrap_or(22);
+            Ok(port)
+        })?,
+    )?;
+
+    let b = ctx.bridge.clone();
+    tbl.set(
+        "user",
+        lua.create_function(move |_, ()| Ok(b.snapshot().username.unwrap_or_default()))?,
+    )?;
+
+    let b = ctx.bridge.clone();
+    tbl.set(
+        "target",
+        lua.create_function(move |_, ()| Ok(b.snapshot().target.unwrap_or_default()))?,
+    )?;
+
+    let b = ctx.bridge.clone();
+    tbl.set(
+        "is_connected",
+        lua.create_function(move |_, ()| Ok(b.snapshot().state == SessionState::Connected))?,
     )?;
 
     let b = ctx.bridge.clone();
@@ -256,6 +582,7 @@ fn register_config_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
                 "default_port" => Some(cfg.connection.default_port.to_string()),
                 "username" => Some(cfg.connection.username.clone()),
                 "password" => Some(cfg.connection.password.clone()),
+                "identity_file" => Some(cfg.connection.identity_file.clone()),
                 "login_script" => Some(cfg.connection.login_script.clone()),
                 "sz_download_dir" => Some(cfg.transfer.sz_download_dir.clone()),
                 "batch_firmware" => Some(cfg.transfer.batch_firmware.clone()),
@@ -264,40 +591,25 @@ fn register_config_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
             Ok(val)
         })?,
     )?;
-    lua.globals().set("config", tbl)
-}
 
-fn register_record_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
-    let tbl = lua.create_table()?;
-    let dirty = Arc::clone(&ctx.history_dirty);
-    let egui_ctx = ctx.egui_ctx.clone();
+    let cfg = ctx.config.clone();
     tbl.set(
-        "append_csv",
-        lua.create_function(
-            move |_, (path, dedup_key, cols_tbl): (String, String, Table)| {
-                let mut cols = Vec::new();
-                for pair in cols_tbl.sequence_values::<Value>() {
-                    let v = pair?;
-                    let text = match v {
-                        Value::String(s) => s.to_str()?.to_string(),
-                        Value::Integer(n) => n.to_string(),
-                        Value::Number(f) => f.to_string(),
-                        Value::Boolean(b) => b.to_string(),
-                        _ => String::new(),
-                    };
-                    cols.push(text);
-                }
-                let appended = append_csv_dedup(Path::new(&path), &dedup_key, &cols)
-                    .map_err(mlua::Error::runtime)?;
-                if appended {
-                    dirty.store(true, Ordering::Release);
-                    egui_ctx.request_repaint();
-                }
-                Ok(appended)
-            },
-        )?,
+        "all",
+        lua.create_function(move |lua, ()| {
+            let out = lua.create_table()?;
+            out.set("ip_prefix", cfg.connection.ip_prefix.clone())?;
+            out.set("default_port", cfg.connection.default_port)?;
+            out.set("username", cfg.connection.username.clone())?;
+            out.set("password", cfg.connection.password.clone())?;
+            out.set("identity_file", cfg.connection.identity_file.clone())?;
+            out.set("login_script", cfg.connection.login_script.clone())?;
+            out.set("sz_download_dir", cfg.transfer.sz_download_dir.clone())?;
+            out.set("batch_firmware", cfg.transfer.batch_firmware.clone())?;
+            Ok(out)
+        })?,
     )?;
-    lua.globals().set("record", tbl)
+
+    lua.globals().set("config", tbl)
 }
 
 fn register_clipboard_api(lua: &Lua) -> mlua::Result<()> {
@@ -311,7 +623,32 @@ fn register_clipboard_api(lua: &Lua) -> mlua::Result<()> {
                 .map_err(|err| mlua::Error::runtime(format!("clipboard set: {err}")))
         })?,
     )?;
+    tbl.set(
+        "get",
+        lua.create_function(|_, ()| {
+            let mut cb = arboard::Clipboard::new()
+                .map_err(|err| mlua::Error::runtime(format!("clipboard init: {err}")))?;
+            cb.get_text()
+                .map_err(|err| mlua::Error::runtime(format!("clipboard get: {err}")))
+        })?,
+    )?;
     lua.globals().set("clipboard", tbl)
+}
+
+fn register_time_api(lua: &Lua) -> mlua::Result<()> {
+    let tbl = lua.create_table()?;
+    tbl.set(
+        "now",
+        lua.create_function(|_, fmt: Option<String>| {
+            let f = fmt.as_deref().unwrap_or("%Y-%m-%dT%H:%M:%S");
+            Ok(Local::now().format(f).to_string())
+        })?,
+    )?;
+    tbl.set(
+        "unix",
+        lua.create_function(|_, ()| Ok(Local::now().timestamp()))?,
+    )?;
+    lua.globals().set("time", tbl)
 }
 
 fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
@@ -372,74 +709,109 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     lua.globals().set("ui", tbl)
 }
 
-pub fn append_csv_dedup(path: &Path, dedup_key: &str, cols: &[String]) -> Result<bool, String> {
-    let _lock = CSV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+/// Builds a shell command with split-quoted start/end sentinels so PTY command echo
+/// can never prematurely match the output regex.
+pub(crate) fn build_exec_command(cmd: &str, token: &str) -> (String, Regex) {
+    let wire = format!(
+        "printf '__TAKT_B''EGIN_%s__\\n' '{token}'; {cmd}; printf '\\n__TAKT_E''XIT_%s_%d__\\n' '{token}' $?\r"
+    );
+    let pattern = format!(r"(?s)__TAKT_BEGIN_{token}__\r?\n(.*?)__TAKT_EXIT_{token}_(\d+)__");
+    let re = Regex::new(&pattern).expect("exec sentinel regex is valid");
+    (wire, re)
+}
+
+pub(crate) fn clean_exec_output(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    normalized
+        .strip_suffix('\n')
+        .unwrap_or(&normalized)
+        .to_string()
+}
+
+fn resolve_fs_path(raw: &str) -> mlua::Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(mlua::Error::runtime("empty path"));
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() {
+        Ok(p)
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|err| mlua::Error::runtime(format!("resolve cwd failed: {err}")))?;
+        Ok(cwd.join(p))
+    }
+}
+
+fn is_ip_history_path(raw: &str, resolved: &Path) -> bool {
+    let norm = raw.replace('\\', "/");
+    if norm == IP_HISTORY_CSV_PATH || norm.ends_with("/ip_list.csv") {
+        return true;
+    }
+    resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("ip_list.csv"))
+}
+
+fn fs_write_locked(path: &Path, content: &str) -> Result<(), String> {
+    let _guard = FS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_parent_dir(path)?;
+    fs::write(path, content).map_err(|err| format!("fs.write {} failed: {err}", path.display()))
+}
+
+fn fs_append_locked(path: &Path, content: &str) -> Result<(), String> {
+    let _guard = FS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_parent_dir(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|err| format!("fs.append open {} failed: {err}", path.display()))?;
+    file.write_all(content.as_bytes())
+        .map_err(|err| format!("fs.append write {} failed: {err}", path.display()))
+}
+
+fn fs_append_unique_locked(path: &Path, key: &str, line: &str) -> Result<bool, String> {
+    let _guard = FS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_parent_dir(path)?;
+    let needle = key.trim();
+    if !needle.is_empty() && path.exists() {
+        let existing = fs::read_to_string(path)
+            .map_err(|err| format!("fs.append_unique read {} failed: {err}", path.display()))?;
+        let exists = existing
+            .lines()
+            .filter_map(csv_second_column)
+            .any(|cell| cell == needle);
+        if exists {
+            return Ok(false);
+        }
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|err| format!("fs.append_unique open {} failed: {err}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .map_err(|err| format!("fs.append_unique write {} failed: {err}", path.display()))?;
+    Ok(true)
+}
+
+fn csv_second_column(line: &str) -> Option<&str> {
+    line.trim_end_matches('\r')
+        .split(',')
+        .nth(1)
+        .map(|cell| cell.trim().trim_matches('"').trim())
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|err| format!("create dir {} failed: {err}", parent.display()))?;
     }
-
-    let key = dedup_key.trim();
-    if !key.is_empty() && path.exists() {
-        let existing = fs::read_to_string(path)
-            .map_err(|err| format!("read {} failed: {err}", path.display()))?;
-        if existing
-            .lines()
-            .any(|line| parse_csv_cells(line).iter().any(|cell| cell == key))
-        {
-            return Ok(false);
-        }
-    }
-
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|err| format!("open {} failed: {err}", path.display()))?;
-
-    let ts = Local::now().format("%Y-%m-%dT%H:%M:%S");
-    let mut line = ts.to_string();
-    for col in cols {
-        line.push(',');
-        if col.contains(',') || col.contains('"') {
-            line.push('"');
-            line.push_str(&col.replace('"', "\"\""));
-            line.push('"');
-        } else {
-            line.push_str(col);
-        }
-    }
-    writeln!(file, "{line}").map_err(|err| format!("write {} failed: {err}", path.display()))?;
-    Ok(true)
-}
-
-fn parse_csv_cells(line: &str) -> Vec<String> {
-    let mut cells = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if in_quotes => {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            }
-            '"' => in_quotes = true,
-            ',' if !in_quotes => {
-                cells.push(cur.trim().to_string());
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    cells.push(cur.trim().to_string());
-    cells
+    Ok(())
 }
 
 #[cfg(test)]
@@ -447,35 +819,58 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::append_csv_dedup;
+    use super::{
+        build_exec_command, clean_exec_output, fs_append_locked, fs_append_unique_locked,
+        fs_write_locked,
+    };
 
     #[test]
-    fn appends_and_deduplicates_csv_rows() {
+    fn exec_sentinel_ignores_pty_command_echo_and_extracts_clean_output() {
+        let (wire, re) = build_exec_command("echo hello && false", "T42");
+        // Simulate interactive PTY echoing the exact sent command before running it
+        let pty_stream = format!(
+            "root@box:~# {wire}\r\n__TAKT_BEGIN_T42__\r\nhello\r\n\r\n__TAKT_EXIT_T42_1__\r\nroot@box:~# "
+        );
+
+        // Must NOT match the echoed command line alone before real output arrives
+        assert!(re.captures(&format!("root@box:~# {wire}\r\n")).is_none());
+
+        let caps = re.captures(&pty_stream).expect("must match real output");
+        assert_eq!(clean_exec_output(&caps[1]), "hello\n");
+        assert_eq!(&caps[2], "1");
+    }
+
+    #[test]
+    fn fs_write_and_append_create_parents_cleanly() {
         let uniq = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("takt_csv_test_{uniq}"));
-        let csv_path = dir.join("ip_list.csv");
+        let dir = std::env::temp_dir().join(format!("takt_fs_test_{uniq}"));
+        let file = dir.join("nested").join("report.txt");
 
-        let cols1 = vec!["192.168.10.25".to_string(), "4a:9c:21:08:7e:f4".to_string()];
+        fs_write_locked(&file, "line1\n").expect("write");
+        fs_append_locked(&file, "line2\n").expect("append");
+        assert_eq!(fs::read_to_string(&file).expect("read"), "line1\nline2\n");
+
+        let csv = dir.join("hosts.csv");
         assert_eq!(
-            append_csv_dedup(&csv_path, "192.168.10.25", &cols1),
+            fs_append_unique_locked(&csv, "192.168.1.250", "2026-01-01,192.168.1.250,aa\n"),
+            Ok(true)
+        );
+        // Must not treat 192.168.1.25 as duplicate of 192.168.1.250
+        assert_eq!(
+            fs_append_unique_locked(&csv, "192.168.1.25", "2026-01-01,192.168.1.25,bb\n"),
             Ok(true)
         );
         assert_eq!(
-            append_csv_dedup(&csv_path, "192.168.10.25", &cols1),
+            fs_append_unique_locked(&csv, "192.168.1.25", "2026-01-01,192.168.1.25,cc\n"),
             Ok(false)
         );
-
-        let cols2 = vec!["192.168.10.26".to_string(), "aa:bb:cc:dd:ee:ff".to_string()];
         assert_eq!(
-            append_csv_dedup(&csv_path, "192.168.10.26", &cols2),
+            fs_append_unique_locked(&csv, "aa", "2026-01-02,other,aa\n"),
             Ok(true)
         );
-
-        let content = fs::read_to_string(&csv_path).expect("read csv");
-        assert_eq!(content.lines().count(), 2);
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }

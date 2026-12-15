@@ -107,10 +107,10 @@ pub fn show_welcome_view(
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(14.0, 6.0);
-                    kbd_chip(ui, "Ctrl+Shift+L", "地址栏");
+                    kbd_chip(ui, "Alt+G", "网格");
                     kbd_chip(ui, "Ctrl+K", "命令");
+                    kbd_chip(ui, "Ctrl+,", "设置");
                     kbd_chip(ui, "Ctrl+Shift+F", "搜索");
-                    kbd_chip(ui, "Ctrl+T", "新标签");
                     kbd_chip(ui, "F11", "极简");
                 });
             });

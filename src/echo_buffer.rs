@@ -153,6 +153,17 @@ impl EchoBuffer {
         inner.cursor = inner.base_offset.saturating_add(inner.text.len());
     }
 
+    pub fn read_since_mark(&self) -> String {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let start_in_buf = inner.cursor.saturating_sub(inner.base_offset);
+        if start_in_buf >= inner.text.len() {
+            return String::new();
+        }
+        let out = inner.text[start_in_buf..].to_string();
+        inner.cursor = inner.base_offset.saturating_add(inner.text.len());
+        out
+    }
+
     pub fn set_log_file(&self, path: Option<PathBuf>) -> Result<(), String> {
         let new_writer = match path {
             Some(p) => {
@@ -213,6 +224,81 @@ impl EchoBuffer {
                 () = &mut notified => {}
             }
         }
+    }
+
+    pub async fn wait_for_any(
+        &self,
+        regexes: &[Regex],
+        timeout: Duration,
+        cancel: &CancelSignal,
+    ) -> Result<Option<(usize, EchoMatch)>, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err("aborted".to_string());
+            }
+
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(hit) = self.try_match_any(regexes) {
+                return Ok(Some(hit));
+            }
+
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+
+            tokio::select! {
+                () = cancel.cancelled() => return Err("aborted".to_string()),
+                () = &mut sleep => return Ok(None),
+                () = &mut notified => {}
+            }
+        }
+    }
+
+    fn try_match_any(&self, regexes: &[Regex]) -> Option<(usize, EchoMatch)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let start_in_buf = inner.cursor.saturating_sub(inner.base_offset);
+        if start_in_buf > inner.text.len() {
+            return None;
+        }
+        let slice = &inner.text[start_in_buf..];
+
+        let mut best: Option<(usize, usize, usize, EchoMatch)> = None;
+        for (idx, re) in regexes.iter().enumerate() {
+            if let Some(caps) = re.captures(slice)
+                && let Some(full) = caps.get(0)
+            {
+                let start = full.start();
+                let better = best
+                    .as_ref()
+                    .is_none_or(|(_, best_start, _, _)| start < *best_start);
+                if better {
+                    let groups = (1..caps.len())
+                        .map(|i| {
+                            caps.get(i)
+                                .map(|m| m.as_str().to_string())
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    best = Some((
+                        idx,
+                        start,
+                        full.end(),
+                        EchoMatch {
+                            full: full.as_str().to_string(),
+                            groups,
+                        },
+                    ));
+                }
+            }
+        }
+
+        let (idx, _, end, matched) = best?;
+        inner.cursor = inner.base_offset + start_in_buf + end;
+        Some((idx, matched))
     }
 
     fn try_match(&self, regex: &Regex) -> Option<EchoMatch> {
