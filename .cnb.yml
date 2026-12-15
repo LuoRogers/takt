@@ -47,11 +47,25 @@ $:
             mkdir -p dist
             cp target/x86_64-pc-windows-gnu/release/takt.exe dist/takt.exe
             (cd dist && sha256sum takt.exe > takt.exe.sha256)
+            PREV_TAG=$(git describe --tags --abbrev=0 "${CNB_BRANCH}^" 2>/dev/null || true)
+            {
+              echo "## Takt ${CNB_BRANCH}"
+              echo ""
+              if [ -n "$PREV_TAG" ]; then
+                echo "### 变更记录 (${PREV_TAG}..${CNB_BRANCH})"
+                git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)"
+              else
+                echo "### 变更记录"
+                git log --pretty=format:"- %s (%h)" -n 20
+              fi
+              echo ""
+              echo ""
+              echo "### 校验和 (SHA-256)"
+              echo '```'
+              cat dist/takt.exe.sha256
+              echo '```'
+            } > dist/CHANGELOG.md
             ls -lh dist/
-        - name: 生成变更日志
-          image: cnbcool/changelog
-          settings:
-            latestChangeLogTarget: dist/CHANGELOG.md
         - name: 创建 Release
           type: git:release
           options:
