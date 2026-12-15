@@ -1,12 +1,17 @@
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Button, Checkbox, Color32, CornerRadius, Frame, Margin, RichText, Stroke, TextEdit, Vec2,
+    self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText,
+    Stroke, TextEdit, Vec2,
 };
 
 use crate::commands::{Action, CommandItem, next_command_id};
+use crate::ui::settings_popover::toggle_checkbox;
 use crate::ui::terminal::BG_CANVAS;
-use crate::ui::top_bar::{BG_BAR, BG_HOVER, COLOR_ERROR, TEXT_MUTED, TEXT_PRIMARY};
+use crate::ui::top_bar::{BG_BAR, BG_HOVER, COLOR_ERROR, COLOR_ONLINE, TEXT_MUTED, TEXT_PRIMARY};
+
+const EDITOR_BORDER: Color32 = Color32::from_rgb(0x2D, 0x33, 0x3F);
+const HINT_COLOR: Color32 = Color32::from_rgb(0x5C, 0x63, 0x70);
 
 pub struct CmdEditorDraft {
     pub edit_idx: Option<usize>,
@@ -58,13 +63,13 @@ impl CmdEditorDraft {
         let group = self.group.trim();
         let body = self.body.trim();
         if name.is_empty() {
-            return Err("name is empty".to_string());
+            return Err("Name is required".to_string());
         }
         if group.is_empty() {
-            return Err("group is empty".to_string());
+            return Err("Group is required".to_string());
         }
         if body.is_empty() {
-            return Err("command/script is empty".to_string());
+            return Err("Command / script path is required".to_string());
         }
         let action = if self.is_lua {
             Action::Lua {
@@ -98,18 +103,26 @@ pub fn show_inline_editor(ui: &mut egui::Ui, draft: &mut CmdEditorDraft) -> Edit
 
     Frame::NONE
         .fill(BG_CANVAS)
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::same(8))
+        .stroke(Stroke::new(1.0, EDITOR_BORDER))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(10))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.spacing_mut().item_spacing.y = 7.0;
 
-            editor_row(ui, "Name", &mut draft.name);
-            editor_row(ui, "Group", &mut draft.group);
+            let title = if draft.edit_idx.is_some() {
+                "EDIT COMMAND"
+            } else {
+                "NEW COMMAND"
+            };
+            ui.label(RichText::new(title).color(HINT_COLOR).size(10.5).strong());
+
+            editor_row(ui, "Name", &mut draft.name, "Tail Vehicle Log");
+            editor_row(ui, "Group", &mut draft.group, "Diag");
 
             ui.horizontal(|ui| {
                 ui.add_sized(
-                    Vec2::new(46.0, 18.0),
-                    egui::Label::new(RichText::new("Type").color(TEXT_MUTED).size(11.5)),
+                    Vec2::new(50.0, 22.0),
+                    egui::Label::new(RichText::new("Type").color(TEXT_MUTED).size(12.0)),
                 );
                 if type_pill(ui, "Send", !draft.is_lua).clicked() {
                     draft.is_lua = false;
@@ -119,45 +132,74 @@ pub fn show_inline_editor(ui: &mut egui::Ui, draft: &mut CmdEditorDraft) -> Edit
                 }
             });
 
-            let body_label = if draft.is_lua { "Script" } else { "Cmd" };
-            editor_row(ui, body_label, &mut draft.body);
+            let (body_label, body_hint) = if draft.is_lua {
+                ("Script", "scripts/batch_flash.lua")
+            } else {
+                ("Cmd", "cat /etc/version")
+            };
+            editor_row(ui, body_label, &mut draft.body, body_hint);
 
             if !draft.is_lua {
-                ui.add(Checkbox::new(&mut draft.enter, "Auto Enter (\\r)"));
+                toggle_checkbox(ui, &mut draft.enter, "Auto Enter (\\r)", COLOR_ONLINE);
             }
 
             if let Some(err) = &draft.error {
-                ui.label(RichText::new(err).color(COLOR_ERROR).size(11.0));
+                ui.label(RichText::new(err).color(COLOR_ERROR).size(11.5));
             }
 
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let save_btn = Button::new(RichText::new("Save").color(TEXT_PRIMARY).size(11.5))
-                    .fill(BG_HOVER)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(4));
-                if ui.add(save_btn).clicked() {
-                    match draft.build() {
-                        Ok(item) => outcome = EditorOutcome::Save(draft.edit_idx, item),
-                        Err(err) => draft.error = Some(err),
-                    }
-                }
-
                 if let Some(idx) = draft.edit_idx {
                     let del_btn =
-                        Button::new(RichText::new("Delete").color(COLOR_ERROR).size(11.5))
+                        Button::new(RichText::new("Delete").color(COLOR_ERROR).size(12.0))
                             .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE);
-                    if ui.add(del_btn).clicked() {
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(0.0, 24.0));
+                    if ui
+                        .add(del_btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         outcome = EditorOutcome::Delete(idx);
                     }
                 }
 
-                let cancel_btn = Button::new(RichText::new("Cancel").color(TEXT_MUTED).size(11.5))
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE);
-                if ui.add(cancel_btn).clicked() {
-                    outcome = EditorOutcome::Close;
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let save_btn = Button::new(
+                        RichText::new("Save")
+                            .color(TEXT_PRIMARY)
+                            .size(12.0)
+                            .strong(),
+                    )
+                    .fill(BG_HOVER)
+                    .stroke(Stroke::new(1.0, EDITOR_BORDER))
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(Vec2::new(56.0, 24.0));
+                    if ui
+                        .add(save_btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        match draft.build() {
+                            Ok(item) => outcome = EditorOutcome::Save(draft.edit_idx, item),
+                            Err(err) => draft.error = Some(err),
+                        }
+                    }
+
+                    let cancel_btn =
+                        Button::new(RichText::new("Cancel").color(TEXT_MUTED).size(12.0))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(48.0, 24.0));
+                    if ui
+                        .add(cancel_btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        outcome = EditorOutcome::Close;
+                    }
+                });
             });
         });
 
@@ -175,25 +217,28 @@ fn type_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
             .fill(bg)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(0.0, 20.0)),
+            .min_size(Vec2::new(44.0, 22.0)),
     )
+    .on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn editor_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
+fn editor_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
     ui.horizontal(|ui| {
         ui.add_sized(
-            Vec2::new(46.0, 18.0),
-            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(11.5)),
+            Vec2::new(50.0, 22.0),
+            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
         );
-        let w = (ui.available_width() - 4.0).max(80.0);
+        let w = (ui.available_width() - 12.0).max(100.0);
         Frame::NONE
             .fill(BG_BAR)
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::symmetric(5, 2))
+            .stroke(Stroke::new(1.0, EDITOR_BORDER))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(7, 4))
             .show(ui, |ui| {
                 let edit = TextEdit::singleline(value)
                     .frame(Frame::NONE)
                     .desired_width(w)
+                    .hint_text(RichText::new(hint).color(HINT_COLOR).size(11.5))
                     .font(egui::FontId::monospace(11.5))
                     .text_color(TEXT_PRIMARY);
                 ui.add(edit);

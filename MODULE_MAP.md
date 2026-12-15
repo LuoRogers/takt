@@ -25,7 +25,7 @@
 - **职责**：注册 `SPEC.md` 最小无头宿主 API：`term.{send,send_line,mark,wait_for,sleep}`、`xfer.{rz_file,sz_save}`、`session.{ip,wait_reconnect}`、`config.get`、`record.append_csv`（去重追加 ISO 时间戳并通知刷新历史）、`clipboard.set`、`ui.{status,confirm}`，含 CSV 去重单测。
 - **公开接口**：`pub fn append_csv_dedup(path: &Path, dedup_key: &str, cols: &[String]) -> Result<bool, String>`、`pub(crate) struct HostContext` / `register_host_apis`
 
-## `src/zmodem_util.rs`（349 行）& `src/zmodem_bridge.rs`（498 行）
+## `src/zmodem_util.rs`（428 行）& `src/zmodem_bridge.rs`（498 行）
 - **职责**：ZModem 帧头探测、文件名清洗、`.tar.gz` 重名时间戳、流式 6 位短 SHA-256、委派调度 `dispatch_zmodem` 及基于 `zmodem2 0.7` 的流式大文件 `rz`/`sz` 引擎（支持批次锁包、Lua 指定路径/文件名、`rfd` 非阻塞多选与 10×CAN 急停恢复）。
 - **公开接口**：`ZMODEM_CANCEL_SEQ` / `ZmodemTrigger` / `TransferDirection` / `TransferOutcome` / `TransferProgress` / `detect_zmodem_trigger` / `sanitize_filename` / `resolve_unique_path` / `compute_short_sha256`
 
@@ -37,10 +37,10 @@
 - `mod.rs`（9 行）：UI 模块导出。
 - `app.rs`（486 行）：`TaktApp` 主窗口骨架、多标签与快捷键管理、配置热同步。
 - `session_actions.rs`（210 行）：`TabSession`、Login Hook 自动触发、单发/群发命令与 Lua 派发、`poll_all_tabs`、`stop_active`。
-- `top_bar.rs`（315 行）& `settings_popover.rs`（336 行）：`34px` 合并栏、历史下拉、多标签圆点条、`⚙` 轻浮层（含 `login_script`、`sz_download_dir`、`batch_firmware` 非阻塞 `rfd` 选择）与异步 `FirmwareLockWatcher`。
+- `top_bar.rs`（385 行）& `settings_popover.rs`（481 行）：`34px` 合并栏（矢量下拉箭头与侧栏折叠图标、占位提示、悬停提示与手型光标）、多标签圆点条、`⚙` 投影浮层（`340px` 分区排版、`Show/Hide` 密码切换、自绘矢量 `toggle_checkbox`、点击外部自动收起）与异步 `FirmwareLockWatcher`。
 - `status_bar.rs`（383 行）：`24px` 常态 / `20px` Zen Mode / 原地 `ui.confirm`（`[Confirm]` `[Cancel]`）/ `Lua · <脚本名>` + 叠加冷青进度条与暗红 `STOP` 急停按钮。
-- `cmd_panel.rs`（374 行）& `cmd_editor.rs`（202 行）：右侧可折叠抽屉（`Ctrl+K`、运行中 Lua 冷青圆点、分组胶囊、群发开关与内联增删改）。
-- `terminal.rs`（437 行）& `term_codec.rs`（207 行）：`alacritty_terminal` 网格渲染、滚轮翻页、划选复制、右键粘贴、`Ctrl+C` 纯发 `SIGINT` 及 ANSI 调色板与单测。
+- `cmd_panel.rs`（433 行）& `cmd_editor.rs`（247 行）：右侧可折叠抽屉（`284px` 宽 + `1px` 分隔线、`30px` 舒适行距、`Ctrl+K` 含空搜索词高亮与清空按钮、分组与工具区防碰撞、稳定悬停编辑、全部按钮悬停提示与手型光标）及带自绘复选框的卡片式内联编辑器。
+- `terminal.rs`（500 行）& `term_codec.rs`（207 行）：`alacritty_terminal` 网格渲染（锁焦过滤防 `Tab`/方向键/`Esc` 失焦、聚焦反色实心/失焦空心光标、历史翻页 3px 滚动条）、划选复制、右键粘贴自动聚焦、`Ctrl+V` 去重、`Ctrl+C` 纯发 `SIGINT` 及 ANSI 调色板与单测。
 
 ## `scripts/`
 - `login_sudo.lua` / `collect_ip.lua` / `batch_flash.lua`：开箱即用产线工序示例脚本。

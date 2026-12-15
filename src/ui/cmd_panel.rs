@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea,
-    Sense, Stroke, TextEdit, Vec2,
+    self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
 };
 
 use crate::commands::{Action, CommandItem, collect_groups, filter_commands};
@@ -13,8 +13,10 @@ use crate::ui::top_bar::{
     TEXT_PRIMARY,
 };
 
-const DRAWER_DEFAULT_WIDTH: f32 = 256.0;
-const ROW_HEIGHT: f32 = 26.0;
+const DRAWER_DEFAULT_WIDTH: f32 = 284.0;
+const ROW_HEIGHT: f32 = 30.0;
+const INPUT_BORDER: Color32 = Color32::from_rgb(0x28, 0x2E, 0x38);
+const DIVIDER_COLOR: Color32 = Color32::from_rgb(0x22, 0x26, 0x2E);
 
 pub struct CmdPanelState {
     pub open: bool,
@@ -81,18 +83,18 @@ pub fn show_cmd_panel(
 
     let frame = Frame::NONE
         .fill(BG_BAR)
-        .inner_margin(Margin::symmetric(10, 8));
+        .inner_margin(Margin::symmetric(12, 10));
 
-    egui::Panel::right("takt_cmd_panel")
+    let panel_resp = egui::Panel::right("takt_cmd_panel")
         .default_size(DRAWER_DEFAULT_WIDTH)
-        .size_range(200.0..=380.0)
+        .size_range(220.0..=420.0)
         .resizable(true)
         .frame(frame)
         .show_separator_line(false)
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 10.0;
 
-            let search_action = show_search_bar(ui, state, &filtered);
+            let (search_action, search_focused) = show_search_bar(ui, state, &filtered);
             if !matches!(search_action, CmdPanelAction::None) {
                 output.action = search_action;
             }
@@ -117,10 +119,14 @@ pub fn show_cmd_panel(
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     for (vis_idx, (orig_idx, item)) in filtered.iter().enumerate() {
-                        let selected = vis_idx == state.selected_idx && !state.search.is_empty();
-                        let is_running = matches!(&item.action, Action::Lua { script } if running_lua == Some(script.as_path()));
+                        let selected = vis_idx == state.selected_idx
+                            && (search_focused || !state.search.is_empty());
+                        let is_running = matches!(
+                            &item.action,
+                            Action::Lua { script } if running_lua == Some(script.as_path())
+                        );
                         let (row_action, hovered) =
                             show_command_row(ui, *orig_idx, item, selected, is_running, state);
                         if hovered {
@@ -133,6 +139,15 @@ pub fn show_cmd_panel(
                 });
         });
 
+    let left_x = panel_resp.response.rect.min.x;
+    ui.painter().line_segment(
+        [
+            Pos2::new(left_x, panel_resp.response.rect.min.y),
+            Pos2::new(left_x, panel_resp.response.rect.max.y),
+        ],
+        Stroke::new(1.0, DIVIDER_COLOR),
+    );
+
     output
 }
 
@@ -140,20 +155,26 @@ fn show_search_bar(
     ui: &mut egui::Ui,
     state: &mut CmdPanelState,
     filtered: &[(usize, &CommandItem)],
-) -> CmdPanelAction {
+) -> (CmdPanelAction, bool) {
     let mut action = CmdPanelAction::None;
+    let mut is_focused = false;
 
     Frame::NONE
         .fill(BG_CANVAS)
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(8, 5))
+        .stroke(Stroke::new(1.0, INPUT_BORDER))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(9, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let avail_w = (ui.available_width() - 40.0).max(80.0);
+                let avail_w = (ui.available_width() - 42.0).max(90.0);
                 let edit = TextEdit::singleline(&mut state.search)
                     .frame(Frame::NONE)
                     .desired_width(avail_w)
-                    .hint_text(RichText::new("Search...").color(COLOR_IDLE).size(12.5))
+                    .hint_text(
+                        RichText::new("Search commands...")
+                            .color(COLOR_IDLE)
+                            .size(12.5),
+                    )
                     .font(egui::FontId::proportional(12.5))
                     .text_color(TEXT_PRIMARY);
                 let resp = ui.add(edit);
@@ -163,7 +184,8 @@ fn show_search_bar(
                     state.focus_search_next = false;
                 }
 
-                if resp.has_focus() {
+                is_focused = resp.has_focus();
+                if is_focused {
                     if ui.input(|i| i.key_pressed(Key::ArrowDown)) && !filtered.is_empty() {
                         state.selected_idx = (state.selected_idx + 1) % filtered.len();
                     } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) && !filtered.is_empty() {
@@ -187,17 +209,34 @@ fn show_search_bar(
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("Ctrl+K")
-                            .color(COLOR_IDLE)
-                            .monospace()
-                            .size(11.0),
-                    );
+                    if !state.search.is_empty() {
+                        if flat_btn(
+                            ui,
+                            "×",
+                            TEXT_MUTED,
+                            Color32::TRANSPARENT,
+                            13.0,
+                            [18.0, 18.0],
+                        )
+                        .on_hover_text("Clear")
+                        .clicked()
+                        {
+                            state.search.clear();
+                            state.selected_idx = 0;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Ctrl+K")
+                                .color(COLOR_IDLE)
+                                .monospace()
+                                .size(11.0),
+                        );
+                    }
                 });
             });
         });
 
-    action
+    (action, is_focused)
 }
 
 fn show_group_and_tools_row(
@@ -206,21 +245,27 @@ fn show_group_and_tools_row(
     groups: &[String],
     state: &mut CmdPanelState,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let tools_w = 56.0;
+        let groups_w = (ui.available_width() - tools_w).max(100.0);
 
-        let all_active = state.selected_group.is_none();
-        if group_capsule(ui, "All", all_active).clicked() {
-            state.selected_group = None;
-            state.selected_idx = 0;
-        }
-        for group in groups {
-            let active = state.selected_group.as_deref() == Some(group.as_str());
-            if group_capsule(ui, group, active).clicked() {
-                state.selected_group = Some(group.clone());
-                state.selected_idx = 0;
-            }
-        }
+        ui.allocate_ui(Vec2::new(groups_w, 24.0), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                if group_capsule(ui, "All", state.selected_group.is_none()).clicked() {
+                    state.selected_group = None;
+                    state.selected_idx = 0;
+                }
+                for group in groups {
+                    let active = state.selected_group.as_deref() == Some(group.as_str());
+                    if group_capsule(ui, group, active).clicked() {
+                        state.selected_group = Some(group.clone());
+                        state.selected_idx = 0;
+                    }
+                }
+            });
+        });
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -230,7 +275,15 @@ fn show_group_and_tools_row(
             } else {
                 (TEXT_MUTED, Color32::TRANSPARENT)
             };
-            if flat_btn(ui, "((•))", bc_color, bc_fill, 11.5, [26.0, 20.0]).clicked() {
+            let bc_tip = if state.broadcast {
+                "Broadcast ON (click to disable)"
+            } else {
+                "Broadcast to all connected tabs"
+            };
+            if flat_btn(ui, "((•))", bc_color, bc_fill, 11.5, [28.0, 22.0])
+                .on_hover_text(bc_tip)
+                .clicked()
+            {
                 state.broadcast = !state.broadcast;
             }
             if flat_btn(
@@ -238,9 +291,10 @@ fn show_group_and_tools_row(
                 "+",
                 TEXT_MUTED,
                 Color32::TRANSPARENT,
-                13.5,
-                [20.0, 20.0],
+                14.0,
+                [22.0, 22.0],
             )
+            .on_hover_text("New command")
             .clicked()
             {
                 state.editor = Some(CmdEditorDraft::new_empty(
@@ -267,6 +321,7 @@ fn flat_btn(
             .corner_radius(CornerRadius::same(4))
             .min_size(Vec2::from(min_size)),
     )
+    .on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn group_capsule(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
@@ -275,7 +330,7 @@ fn group_capsule(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response
     } else {
         (Color32::TRANSPARENT, TEXT_MUTED)
     };
-    flat_btn(ui, label, fg, bg, 11.5, [0.0, 20.0])
+    flat_btn(ui, label, fg, bg, 11.5, [0.0, 22.0])
 }
 
 fn show_command_row(
@@ -288,38 +343,42 @@ fn show_command_row(
 ) -> (CmdPanelAction, bool) {
     let avail_w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, ROW_HEIGHT), Sense::click());
-    let hovered = resp.hovered();
+    let row_hovered = ui.rect_contains_pointer(rect);
+    if row_hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
 
-    if hovered || kb_selected || is_running {
+    if row_hovered || kb_selected || is_running {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), BG_HOVER);
+            .rect_filled(rect, CornerRadius::same(5), BG_HOVER);
     }
 
     let mut action = CmdPanelAction::None;
     let mut star_clicked = false;
     let mut edit_clicked = false;
 
-    let inner_rect = rect.shrink2(Vec2::new(6.0, 0.0));
+    let inner_rect = rect.shrink2(Vec2::new(8.0, 0.0));
     let mut child_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(inner_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    child_ui.spacing_mut().item_spacing.x = 6.0;
+    child_ui.spacing_mut().item_spacing.x = 7.0;
 
-    let (star_char, star_color) = if item.pinned {
-        ("★", COLOR_CYAN)
+    let (star_char, star_color, star_tip) = if item.pinned {
+        ("★", COLOR_CYAN, "Unpin")
     } else {
-        ("☆", COLOR_IDLE)
+        ("☆", COLOR_IDLE, "Pin to top")
     };
     if flat_btn(
         &mut child_ui,
         star_char,
         star_color,
         Color32::TRANSPARENT,
-        12.0,
-        [14.0, 18.0],
+        12.5,
+        [16.0, 20.0],
     )
+    .on_hover_text(star_tip)
     .clicked()
     {
         star_clicked = true;
@@ -336,7 +395,7 @@ fn show_command_row(
         .painter()
         .circle_filled(dot_rect.center(), dot_radius, dot_color);
 
-    let name_color = if hovered || kb_selected {
+    let name_color = if row_hovered || kb_selected || is_running {
         TEXT_PRIMARY
     } else {
         Color32::from_rgb(0xC9, 0xD1, 0xD9)
@@ -344,16 +403,17 @@ fn show_command_row(
     child_ui
         .add(egui::Label::new(RichText::new(&item.name).color(name_color).size(12.5)).truncate());
 
-    if hovered {
+    if row_hovered {
         child_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if flat_btn(
                 ui,
-                "✎",
+                "···",
                 TEXT_MUTED,
                 Color32::TRANSPARENT,
-                11.5,
-                [16.0, 18.0],
+                12.0,
+                [22.0, 20.0],
             )
+            .on_hover_text("Edit command")
             .clicked()
             {
                 edit_clicked = true;
@@ -369,6 +429,5 @@ fn show_command_row(
         action = CmdPanelAction::Execute(orig_idx);
     }
 
-    let row_hovered = hovered || ui.rect_contains_pointer(rect);
     (action, row_hovered)
 }

@@ -1,9 +1,11 @@
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
-use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, EventFilter, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
 
 use crate::ssh_session::{SshSessionHandle, lock_term};
 pub use crate::ui::term_codec::BG_CANVAS;
@@ -51,8 +53,27 @@ impl TerminalView {
         let avail = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
 
-        if request_focus || response.clicked() || response.drag_started() {
+        if request_focus
+            || response.clicked()
+            || response.secondary_clicked()
+            || response.drag_started()
+        {
             response.request_focus();
+        }
+
+        let has_focus = response.has_focus();
+        if has_focus {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                );
+            });
         }
 
         let font_id = FontId::monospace(FONT_SIZE);
@@ -87,7 +108,7 @@ impl TerminalView {
             &mut outcome,
         );
 
-        if response.has_focus() {
+        if has_focus {
             self.handle_keyboard(ui, session, &mut outcome);
         }
 
@@ -98,6 +119,7 @@ impl TerminalView {
             &font_id,
             cell_width,
             cell_height,
+            has_focus,
             session,
         );
 
@@ -206,6 +228,7 @@ impl TerminalView {
         let events = ui.input(|i| i.events.clone());
 
         let mut sent_sigint_this_frame = false;
+        let mut handled_paste_this_frame = false;
         let mut to_send: Vec<u8> = Vec::new();
 
         for event in events {
@@ -217,6 +240,7 @@ impl TerminalView {
                     }
                 }
                 egui::Event::Paste(text) => {
+                    handled_paste_this_frame = true;
                     if !text.is_empty()
                         && let Err(err) = send_paste(session, &text)
                     {
@@ -236,6 +260,10 @@ impl TerminalView {
                         || (modifiers.ctrl
                             && !modifiers.alt
                             && matches!(key, Key::Tab | Key::W | Key::K))
+                    {
+                        continue;
+                    }
+                    if handled_paste_this_frame && modifiers.ctrl && !modifiers.alt && key == Key::V
                     {
                         continue;
                     }
@@ -274,18 +302,21 @@ impl TerminalView {
         font_id: &FontId,
         cell_width: f32,
         cell_height: f32,
+        has_focus: bool,
         session: &SshSessionHandle,
     ) {
         let painter = ui.painter_at(outer_rect);
         painter.rect_filled(outer_rect, 0.0, BG_CANVAS);
 
         let term = lock_term(session.term());
+        let history_size = term.grid().history_size();
         let content = term.renderable_content();
         let display_offset = content.display_offset as i32;
         let selection = content.selection;
         let cursor = content.cursor;
         let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR);
 
+        let mut cursor_painted = false;
         for cell in content.display_iter {
             let flags = cell.flags;
             if flags.contains(Flags::WIDE_CHAR_SPACER)
@@ -323,8 +354,17 @@ impl TerminalView {
                 fg = dim_color(fg);
             }
 
+            let is_cursor_cell = show_cursor && cell.point == cursor.point;
             let is_selected = selection.is_some_and(|sel| sel.contains(cell.point));
-            let final_bg = if is_selected { SELECTION_BG } else { bg };
+            let final_bg = if is_cursor_cell && has_focus {
+                cursor_painted = true;
+                fg = BG_CANVAS;
+                CURSOR_BG
+            } else if is_selected {
+                SELECTION_BG
+            } else {
+                bg
+            };
             if final_bg != BG_CANVAS {
                 painter.rect_filled(cell_rect, 0.0, final_bg);
             }
@@ -341,6 +381,16 @@ impl TerminalView {
                 );
             }
 
+            if is_cursor_cell && !has_focus {
+                cursor_painted = true;
+                painter.rect_stroke(
+                    cell_rect,
+                    0.0,
+                    Stroke::new(1.0, CURSOR_BG),
+                    StrokeKind::Inside,
+                );
+            }
+
             if flags.contains(Flags::UNDERLINE) {
                 let uy = y + cell_height - 2.0;
                 painter.line_segment(
@@ -353,24 +403,37 @@ impl TerminalView {
             }
         }
 
-        if show_cursor {
+        if show_cursor && !cursor_painted {
             let cursor_row = cursor.point.line.0 + display_offset;
             if cursor_row >= 0 && cursor_row < i32::from(self.rows) {
                 let cx = inner_rect.min.x + (cursor.point.column.0 as f32) * cell_width;
                 let cy = inner_rect.min.y + (cursor_row as f32) * cell_height;
                 let cursor_rect =
                     Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_width, cell_height));
-                painter.rect_filled(
-                    cursor_rect,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(
-                        CURSOR_BG.r(),
-                        CURSOR_BG.g(),
-                        CURSOR_BG.b(),
-                        180,
-                    ),
-                );
+                if has_focus {
+                    painter.rect_filled(cursor_rect, 0.0, CURSOR_BG);
+                } else {
+                    painter.rect_stroke(
+                        cursor_rect,
+                        0.0,
+                        Stroke::new(1.0, CURSOR_BG),
+                        StrokeKind::Inside,
+                    );
+                }
             }
+        }
+
+        if display_offset > 0 && history_size > 0 {
+            let total_lines = (history_size + usize::from(self.rows)) as f32;
+            let track_h = outer_rect.height() - 8.0;
+            let thumb_h = ((f32::from(self.rows) / total_lines) * track_h).clamp(20.0, track_h);
+            let frac = 1.0 - (display_offset as f32 / history_size as f32).clamp(0.0, 1.0);
+            let thumb_y = outer_rect.min.y + 4.0 + frac * (track_h - thumb_h);
+            let thumb_rect = Rect::from_min_size(
+                Pos2::new(outer_rect.max.x - 5.0, thumb_y),
+                Vec2::new(3.0, thumb_h),
+            );
+            painter.rect_filled(thumb_rect, 1.5, Color32::from_rgb(0x3B, 0x42, 0x52));
         }
     }
 

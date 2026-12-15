@@ -2,14 +2,21 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use eframe::egui::{
-    self, Area, Button, Checkbox, Color32, CornerRadius, Frame, Id, Margin, Order, Pos2, RichText,
-    Stroke, TextEdit, Vec2,
+    self, Align, Area, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order,
+    Pos2, RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
 use crate::config::{AppConfig, ConnectionConfig, FirmwareLockInfo, TransferConfig};
 use crate::ui::terminal::BG_CANVAS;
-use crate::ui::top_bar::{BG_BAR, BG_HOVER, COLOR_ERROR, TEXT_MUTED, TEXT_PRIMARY};
+use crate::ui::top_bar::{
+    BG_HOVER, COLOR_CYAN, COLOR_ERROR, COLOR_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
+};
 use crate::zmodem_util::compute_short_sha256;
+
+const POPOVER_BG: Color32 = Color32::from_rgb(0x1C, 0x20, 0x27);
+const POPOVER_BORDER: Color32 = Color32::from_rgb(0x2D, 0x33, 0x3F);
+const SECTION_TEXT: Color32 = Color32::from_rgb(0x6E, 0x76, 0x81);
+const POPOVER_WIDTH: f32 = 340.0;
 
 #[derive(Default)]
 pub struct FirmwareLockWatcher {
@@ -89,6 +96,7 @@ pub struct ConfigDraft {
     pub port_text: String,
     pub username: String,
     pub password: String,
+    pub show_password: bool,
     pub auto_reconnect: bool,
     pub interval_text: String,
     pub login_script: String,
@@ -106,6 +114,7 @@ impl ConfigDraft {
             port_text: cfg.connection.default_port.to_string(),
             username: cfg.connection.username.clone(),
             password: cfg.connection.password.clone(),
+            show_password: false,
             auto_reconnect: cfg.connection.auto_reconnect,
             interval_text: cfg.connection.reconnect_interval_secs.to_string(),
             login_script: cfg.connection.login_script.clone(),
@@ -131,9 +140,7 @@ impl ConfigDraft {
                 }
                 self.picker_rx = None;
             }
-            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
-                self.picker_rx = None;
-            }
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.picker_rx = None,
             Err(mpsc::TryRecvError::Empty) => {}
         }
     }
@@ -165,12 +172,12 @@ impl ConfigDraft {
             .port_text
             .trim()
             .parse::<u16>()
-            .map_err(|_| "invalid port".to_string())?;
+            .map_err(|_| "Invalid port (1–65535)".to_string())?;
         let reconnect_interval_secs = self
             .interval_text
             .trim()
             .parse::<u64>()
-            .map_err(|_| "invalid interval".to_string())?
+            .map_err(|_| "Invalid retry interval".to_string())?
             .max(1);
         let sz_dir = self.sz_download_dir.trim();
         let sz_download_dir = if sz_dir.is_empty() {
@@ -212,52 +219,99 @@ pub fn show_settings_popover(
     }
 
     let mut saved = None;
-    let clamped_x = anchor.x.max(10.0);
-    Area::new(Id::new("takt_config_popup"))
+    let max_x = (ctx.content_rect().max.x - POPOVER_WIDTH - 24.0).max(10.0);
+    let pos = Pos2::new(anchor.x.clamp(10.0, max_x), anchor.y);
+
+    let area_resp = Area::new(Id::new("takt_config_popup"))
         .order(Order::Foreground)
-        .fixed_pos(Pos2::new(clamped_x, anchor.y))
+        .fixed_pos(pos)
         .show(ctx, |ui| {
             Frame::NONE
-                .fill(BG_BAR)
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::same(10))
+                .fill(POPOVER_BG)
+                .stroke(Stroke::new(1.0, POPOVER_BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .shadow(Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(140),
+                })
+                .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.set_width(260.0);
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.set_width(POPOVER_WIDTH);
+                    ui.spacing_mut().item_spacing.y = 8.0;
 
-                    config_field(ui, "Prefix", &mut draft.ip_prefix, false);
-                    config_field(ui, "Port", &mut draft.port_text, false);
-                    config_field(ui, "User", &mut draft.username, false);
-                    config_field(ui, "Pass", &mut draft.password, true);
-                    config_field(ui, "Retry(s)", &mut draft.interval_text, false);
-                    ui.add(Checkbox::new(&mut draft.auto_reconnect, "Auto reconnect"));
-                    if path_field(ui, "Login Lua", &mut draft.login_script) {
+                    section_header(ui, "CONNECTION");
+                    text_row(ui, "IP Prefix", &mut draft.ip_prefix, "192.168.10.");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        compact_field(ui, "Port", &mut draft.port_text, 64.0);
+                        compact_field(ui, "Retry (s)", &mut draft.interval_text, 54.0);
+                    });
+                    text_row(ui, "Username", &mut draft.username, "root");
+                    password_row(ui, &mut draft.password, &mut draft.show_password);
+                    if path_row(
+                        ui,
+                        "Login Lua",
+                        &mut draft.login_script,
+                        "scripts/login_sudo.lua",
+                    ) {
                         draft.spawn_file_picker(PickerTarget::LoginScript, ctx.clone());
                     }
+                    toggle_checkbox(
+                        ui,
+                        &mut draft.auto_reconnect,
+                        "Auto reconnect on drop",
+                        COLOR_ONLINE,
+                    );
 
-                    ui.add_space(2.0);
-                    if path_field(ui, "sz Dir", &mut draft.sz_download_dir) {
+                    ui.add_space(4.0);
+                    section_header(ui, "ZMODEM TRANSFER");
+                    if path_row(
+                        ui,
+                        "sz Dir",
+                        &mut draft.sz_download_dir,
+                        "workspace/downloads",
+                    ) {
                         draft.spawn_dir_picker(ctx.clone());
                     }
-                    if path_field(ui, "Firmware", &mut draft.batch_firmware) {
+                    if path_row(
+                        ui,
+                        "Firmware",
+                        &mut draft.batch_firmware,
+                        "Select firmware file...",
+                    ) {
                         draft.spawn_file_picker(PickerTarget::BatchFirmware, ctx.clone());
                     }
-                    ui.add(Checkbox::new(
+                    toggle_checkbox(
+                        ui,
                         &mut draft.batch_lock_enabled,
-                        "Batch lock (direct rz)",
-                    ));
+                        "Batch lock (direct rz upload)",
+                        COLOR_CYAN,
+                    );
 
                     if let Some(err) = &draft.error {
                         ui.label(RichText::new(err).color(COLOR_ERROR).size(11.5));
                     }
 
-                    ui.horizontal(|ui| {
-                        let save_btn =
-                            Button::new(RichText::new("Save").color(TEXT_PRIMARY).size(12.0))
-                                .fill(BG_HOVER)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(4));
-                        if ui.add(save_btn).clicked() {
+                    ui.add_space(4.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let save_btn = Button::new(
+                            RichText::new("Save")
+                                .color(TEXT_PRIMARY)
+                                .size(12.0)
+                                .strong(),
+                        )
+                        .fill(BG_HOVER)
+                        .stroke(Stroke::new(1.0, POPOVER_BORDER))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(Vec2::new(64.0, 26.0));
+                        if ui
+                            .add(save_btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             match draft.build() {
                                 Ok(cfg) => {
                                     draft.error = None;
@@ -269,68 +323,159 @@ pub fn show_settings_popover(
                         }
 
                         let cancel_btn =
-                            Button::new(RichText::new("Close").color(TEXT_MUTED).size(12.0))
+                            Button::new(RichText::new("Cancel").color(TEXT_MUTED).size(12.0))
                                 .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE);
-                        if ui.add(cancel_btn).clicked() {
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(56.0, 26.0));
+                        if ui
+                            .add(cancel_btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             *open = false;
                         }
                     });
                 });
         });
 
+    if saved.is_none()
+        && draft.picker_rx.is_none()
+        && ctx.input(|i| i.pointer.any_pressed())
+        && let Some(p) = ctx.input(|i| i.pointer.interact_pos())
+        && !area_resp.response.rect.contains(p)
+        && p.y > 34.0
+    {
+        *open = false;
+    }
+
     saved
 }
 
-fn config_field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) {
+fn section_header(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).color(SECTION_TEXT).size(10.5).strong());
+}
+
+fn input_box(ui: &mut egui::Ui, width: f32, value: &mut String, hint: &str, password: bool) {
+    Frame::NONE
+        .fill(BG_CANVAS)
+        .stroke(Stroke::new(1.0, POPOVER_BORDER))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            let edit = TextEdit::singleline(value)
+                .password(password)
+                .frame(Frame::NONE)
+                .desired_width(width)
+                .hint_text(RichText::new(hint).color(SECTION_TEXT).size(12.0))
+                .font(egui::FontId::monospace(12.0))
+                .text_color(TEXT_PRIMARY);
+            ui.add(edit);
+        });
+}
+
+fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
     ui.horizontal(|ui| {
         ui.add_sized(
-            Vec2::new(60.0, 20.0),
+            Vec2::new(72.0, 24.0),
             egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
         );
-        Frame::NONE
-            .fill(BG_CANVAS)
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::symmetric(6, 2))
-            .show(ui, |ui| {
-                let edit = TextEdit::singleline(value)
-                    .password(password)
-                    .frame(Frame::NONE)
-                    .desired_width(178.0)
-                    .font(egui::FontId::monospace(12.0))
-                    .text_color(TEXT_PRIMARY);
-                ui.add(edit);
-            });
+        input_box(ui, 238.0, value, hint, false);
     });
 }
 
-fn path_field(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
-    let mut browse_clicked = false;
+fn compact_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
+    ui.add_sized(
+        Vec2::new(72.0, 24.0),
+        egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
+    );
+    input_box(ui, width, value, "", false);
+}
+
+fn password_row(ui: &mut egui::Ui, value: &mut String, show: &mut bool) {
     ui.horizontal(|ui| {
         ui.add_sized(
-            Vec2::new(60.0, 20.0),
-            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
+            Vec2::new(72.0, 24.0),
+            egui::Label::new(RichText::new("Password").color(TEXT_MUTED).size(12.0)),
         );
-        Frame::NONE
-            .fill(BG_CANVAS)
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::symmetric(6, 2))
-            .show(ui, |ui| {
-                let edit = TextEdit::singleline(value)
-                    .frame(Frame::NONE)
-                    .desired_width(148.0)
-                    .font(egui::FontId::monospace(11.5))
-                    .text_color(TEXT_PRIMARY);
-                ui.add(edit);
-            });
-        let btn = Button::new(RichText::new("…").color(TEXT_MUTED).size(12.0))
+        input_box(ui, 186.0, value, "SSH password", !*show);
+        let toggle_lbl = if *show { "Hide" } else { "Show" };
+        let btn = Button::new(RichText::new(toggle_lbl).color(TEXT_MUTED).size(11.5))
             .fill(BG_HOVER)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(3))
-            .min_size(Vec2::new(22.0, 20.0));
-        if ui.add(btn).clicked() {
-            browse_clicked = true;
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(42.0, 24.0));
+        if ui
+            .add(btn)
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+        {
+            *show = !*show;
         }
     });
-    browse_clicked
+}
+
+fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> bool {
+    let mut browse = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            Vec2::new(72.0, 24.0),
+            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
+        );
+        input_box(ui, 198.0, value, hint, false);
+        let btn = Button::new(RichText::new("…").color(TEXT_PRIMARY).size(12.0))
+            .fill(BG_HOVER)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(30.0, 24.0));
+        if ui
+            .add(btn)
+            .on_hover_text("Browse...")
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+        {
+            browse = true;
+        }
+    });
+    browse
+}
+
+pub fn toggle_checkbox(ui: &mut egui::Ui, value: &mut bool, label: &str, accent: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (box_rect, resp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
+        let label_resp = ui.add(
+            egui::Label::new(
+                RichText::new(label)
+                    .color(if *value { TEXT_PRIMARY } else { TEXT_MUTED })
+                    .size(12.0),
+            )
+            .sense(Sense::click()),
+        );
+        if resp.hovered() || label_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() || label_resp.clicked() {
+            *value = !*value;
+        }
+
+        if *value {
+            ui.painter()
+                .rect_filled(box_rect, CornerRadius::same(3), accent);
+            let p1 = Pos2::new(box_rect.min.x + 3.2, box_rect.center().y + 0.3);
+            let p2 = Pos2::new(box_rect.min.x + 6.2, box_rect.max.y - 3.6);
+            let p3 = Pos2::new(box_rect.max.x - 3.0, box_rect.min.y + 3.8);
+            let check = Stroke::new(1.8, BG_CANVAS);
+            ui.painter().line_segment([p1, p2], check);
+            ui.painter().line_segment([p2, p3], check);
+        } else {
+            ui.painter()
+                .rect_filled(box_rect, CornerRadius::same(3), BG_CANVAS);
+            ui.painter().rect_stroke(
+                box_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0, POPOVER_BORDER),
+                StrokeKind::Inside,
+            );
+        }
+    });
 }

@@ -46,7 +46,7 @@ enter = false
 id = "cmd_005"
 group = "Flash"
 name = "Batch Flash ECU"
-pinned = false
+pinned = true
 
 [commands.action]
 type = "lua"

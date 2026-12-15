@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Align, Area, Button, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2,
-    RichText, Sense, Stroke, TextEdit, Vec2,
+    self, Align, Area, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order,
+    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
 use crate::config::{AppConfig, is_short_code_input};
@@ -83,37 +83,55 @@ pub fn show_top_bar(
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(8, 3));
 
+                let edit_id = Id::new("takt_target_input");
+                let mut prefix_clicked = false;
                 let pill_resp = input_frame.show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         if show_prefix {
-                            ui.label(
-                                RichText::new(&config.connection.ip_prefix)
-                                    .color(TEXT_MUTED)
-                                    .monospace()
-                                    .size(12.5),
+                            let prefix_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&config.connection.ip_prefix)
+                                        .color(TEXT_MUTED)
+                                        .monospace()
+                                        .size(12.5),
+                                )
+                                .sense(Sense::click()),
                             );
+                            if prefix_resp.clicked() {
+                                prefix_clicked = true;
+                            }
                         }
                         let edit = TextEdit::singleline(target_input)
+                            .id(edit_id)
                             .frame(Frame::NONE)
                             .desired_width(if show_prefix { 76.0 } else { 156.0 })
+                            .hint_text(
+                                RichText::new(if show_prefix { "25" } else { "host:port" })
+                                    .color(COLOR_IDLE)
+                                    .monospace()
+                                    .size(12.0),
+                            )
                             .font(egui::FontId::monospace(12.5))
                             .text_color(TEXT_PRIMARY);
                         let resp = ui.add(edit);
+                        if prefix_clicked {
+                            resp.request_focus();
+                        }
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             *history_open = false;
-                            action = TopBarAction::ConnectInput;
-                        }
-                        if !history.is_empty() {
-                            let toggle =
-                                Button::new(RichText::new("▾").color(TEXT_MUTED).size(11.0))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .min_size(Vec2::new(16.0, 18.0));
-                            if ui.add(toggle).clicked() {
-                                *history_open = !*history_open;
-                                *config_open = false;
+                            if !target_input.trim().is_empty() {
+                                action = TopBarAction::ConnectInput;
                             }
+                        }
+                        if !history.is_empty()
+                            && chevron_button(ui, *history_open)
+                                .on_hover_text("Recent hosts")
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            *history_open = !*history_open;
+                            *config_open = false;
                         }
                     });
                 });
@@ -133,7 +151,12 @@ pub fn show_top_bar(
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(4))
                     .min_size(Vec2::new(24.0, 22.0));
-                if ui.add(add_btn).clicked() {
+                if ui
+                    .add(add_btn)
+                    .on_hover_text("New tab")
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
                     action = TopBarAction::NewTab;
                 }
 
@@ -148,8 +171,11 @@ pub fn show_top_bar(
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(4))
                         .min_size(Vec2::new(24.0, 22.0));
-                    let gear_resp = ui.add(gear_btn);
-                    gear_anchor = gear_resp.rect.right_bottom() + Vec2::new(-280.0, 4.0);
+                    let gear_resp = ui
+                        .add(gear_btn)
+                        .on_hover_text("Settings")
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    gear_anchor = gear_resp.rect.right_bottom() + Vec2::new(-350.0, 6.0);
                     if gear_resp.clicked() {
                         *config_open = !*config_open;
                         *history_open = false;
@@ -158,17 +184,11 @@ pub fn show_top_bar(
                         }
                     }
 
-                    let drawer_fill = if cmd_panel_open {
-                        BG_HOVER
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let drawer_btn = Button::new(RichText::new("◫").color(TEXT_MUTED).size(14.0))
-                        .fill(drawer_fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(Vec2::new(24.0, 22.0));
-                    if ui.add(drawer_btn).clicked() {
+                    if drawer_toggle_button(ui, cmd_panel_open)
+                        .on_hover_text("Toggle commands")
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         action = TopBarAction::ToggleCmdPanel;
                     }
                 });
@@ -312,4 +332,54 @@ fn show_history_popup(
     }
 
     selected
+}
+
+fn chevron_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(16.0, 18.0), Sense::click());
+    if resp.hovered() || active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(3), BG_HOVER);
+    }
+    let c = rect.center();
+    let color = if resp.hovered() || active {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    let stroke = Stroke::new(1.3, color);
+    ui.painter().line_segment(
+        [Pos2::new(c.x - 3.5, c.y - 1.5), Pos2::new(c.x, c.y + 2.0)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.5, c.y - 1.5)],
+        stroke,
+    );
+    resp
+}
+
+fn drawer_toggle_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
+    if resp.hovered() || open {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), BG_HOVER);
+    }
+    let icon = Rect::from_center_size(rect.center(), Vec2::new(13.0, 11.0));
+    let color = if resp.hovered() || open {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    let stroke = Stroke::new(1.2, color);
+    ui.painter()
+        .rect_stroke(icon, CornerRadius::same(2), stroke, StrokeKind::Inside);
+    let split_x = icon.max.x - 4.0;
+    ui.painter().line_segment(
+        [
+            Pos2::new(split_x, icon.min.y + 1.0),
+            Pos2::new(split_x, icon.max.y - 1.0),
+        ],
+        stroke,
+    );
+    resp
 }

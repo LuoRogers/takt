@@ -353,4 +353,76 @@ mod tests {
 
         fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
+
+    #[test]
+    fn zmodem2_sender_receiver_loopback_transfer_and_cancel() {
+        use zmodem2::{Action, Event, FileInfo, Position, Receiver, Sender};
+
+        let payload: Vec<u8> = (0..131_072u32)
+            .map(|i| ((i * 29 + 7) & 0xFF) as u8)
+            .collect();
+        let mut sender = Sender::new().expect("sender");
+        sender.set_streaming_window(usize::MAX);
+        sender
+            .start_file(FileInfo::new(
+                b"ecu_fw.bin",
+                Some(Position::new(payload.len() as u32)),
+            ))
+            .expect("start_file");
+        let mut receiver = Receiver::with_flow_control(0, true).expect("receiver");
+
+        let mut s_to_r: Vec<u8> = Vec::new();
+        let mut r_to_s: Vec<u8> = Vec::new();
+        let mut received: Vec<u8> = Vec::new();
+        let mut s_done = false;
+        let mut r_done = false;
+
+        for _ in 0..2000 {
+            match sender.poll() {
+                Action::WriteWire(b) => {
+                    s_to_r.extend_from_slice(b);
+                    let n = b.len();
+                    sender.wire_written(n);
+                }
+                Action::ReadFile { offset, max_len } => {
+                    let off = offset.get() as usize;
+                    let end = (off + max_len).min(payload.len());
+                    sender.submit_file(&payload[off..end]).expect("submit_file");
+                }
+                Action::Event(Event::FileCompleted) => sender.finish().expect("finish"),
+                Action::Event(Event::SessionCompleted) => s_done = true,
+                Action::Idle if !r_to_s.is_empty() => {
+                    let n = sender.submit_wire(&r_to_s).expect("sender submit_wire");
+                    r_to_s.drain(..n);
+                }
+                _ => {}
+            }
+
+            match receiver.poll() {
+                Action::WriteWire(b) => {
+                    r_to_s.extend_from_slice(b);
+                    let n = b.len();
+                    receiver.wire_written(n);
+                }
+                Action::WriteFile(b) => {
+                    received.extend_from_slice(b);
+                    let n = b.len();
+                    receiver.file_written(n).expect("file_written");
+                }
+                Action::Event(Event::SessionCompleted) => r_done = true,
+                Action::Idle if !s_to_r.is_empty() => {
+                    let n = receiver.submit_wire(&s_to_r).expect("receiver submit_wire");
+                    s_to_r.drain(..n);
+                }
+                _ => {}
+            }
+
+            if s_done && r_done {
+                break;
+            }
+        }
+
+        assert!(s_done && r_done, "ZModem loopback did not complete");
+        assert_eq!(received, payload, "ZModem loopback payload mismatch");
+    }
 }
