@@ -9,16 +9,16 @@ pub const COMMANDS_FILE_NAME: &str = "commands.toml";
 const DEFAULT_COMMANDS_TEMPLATE: &str = r#"[[commands]]
 id = "cmd_001"
 group = "Diag"
-name = "ECU Version"
+name = "System Version"
 pinned = true
 action = { type = "send", text = "cat /etc/version", enter = true }
 
 [[commands]]
 id = "cmd_002"
-group = "Diag"
-name = "Tail Vehicle Log"
+group = "Log"
+name = "Tail Syslog"
 pinned = true
-action = { type = "send", text = "tail -f /var/log/vehicle.log", enter = true }
+action = { type = "send", text = "tail -f /var/log/syslog", enter = true }
 
 [[commands]]
 id = "cmd_003"
@@ -36,8 +36,8 @@ action = { type = "send", text = "tcpdump -i eth0 port ", enter = false }
 
 [[commands]]
 id = "cmd_005"
-group = "Flash"
-name = "Batch Flash ECU"
+group = "Transfer"
+name = "Upload & Restart"
 pinned = false
 action = { type = "lua", script = "scripts/batch_flash.lua" }
 "#;
