@@ -1,0 +1,149 @@
+# Takt
+
+面向汽车产线调试的纯原生 Rust SSH 终端。单文件绿色 `takt.exe`，无线程外的运行时依赖（无 WebView / JS / 外部 DLL），启动即用、不写注册表。
+
+![Takt](docs/demo.jpeg)
+
+## 为什么需要 Takt
+
+产线刷写车机时，工程师要反复做同样的事：输末段数字连同一网段的机器、`sudo su` 提权、敲仓库里那几条命令、`rz` 传固件、记下 IP 台账。Takt 把这些动作固化成配置与 Lua 工序脚本，界面只保留终端本身，不弹模态框、不出现引导文案。
+
+## 核心能力
+
+- **网段短码秒连**：配置固定前缀（默认 `192.168.10.`）后，只输末段数字 `25` 即直连 `192.168.10.25`；输入完整 IP 或 `[user@]host[:port]` 也照常解析。历史 `workspace/ip_list.csv` 可一键重连。
+- **多标签 + 免打扰**：顶部 34px 合并栏管理标签（`.25` / `.26` / `+`），右键菜单可复制/重连/清屏/关闭其他；连接全流程无指纹确认弹窗。
+- **登录后自动执行（Login Hook）**：`login_script` 在连接与重连成功后自动运行，用于免密/自动提权、采集 IP。
+- **断线自动重连**：状态机提示 + 自动重试，重连后自动重跑 Login Hook。
+- **快捷命令抽屉**：`commands.toml` 百条命令按分组展示，`Ctrl+K` 搜索（名称与内容），星标置顶，支持单行直发、仅填不回车、运行 Lua 脚本、群发到所有已连接标签；界面内可增删改并实时回写。
+- **静默 ZModem 传输**：嗅探终端流自动接管 `rz` / `sz`；`sz` 直落下载目录，重名自动追加 `_YYYYMMDD_HHMMSS`；`rz` 常规走原生文件框，开启批次锁包或由脚本调用时直接喂锁定固件；`Ctrl+C` / 状态栏 `STOP` 可干净退出传输。
+- **无头 Lua 工序引擎**：`mlua`（Lua 5.4，vendored，静态编进 exe）执行产线工序，回显旁路镜像做正则等待，指令计数钩子保证死循环与阻塞等待都能毫秒级急停。
+- **终端体验**：`alacritty_terminal` 网格内核，合批渲染、`Ctrl+Shift+F` 回滚搜索、双击选词/三击选行、`Ctrl+=/−/0` 缩放、Windows 中文 IME、右键粘贴、`Ctrl+C` 纯发 `SIGINT`。
+
+## 安装
+
+### 直接使用
+
+从 [Releases](/rakustudio/takt/-/releases) 下载 `takt.exe`，与生成的 `config.toml`、`commands.toml`、`scripts/` 放在同一目录运行：
+
+```text
+takt/
+├── takt.exe
+├── config.toml     # 首次启动自动生成
+├── commands.toml   # 首次启动自动生成
+├── scripts/        # Lua 工序脚本（热读取）
+└── workspace/      # sz 下载文件与 ip_list.csv 台账
+```
+
+### 从源码构建
+
+需要 Rust 1.88+（edition 2024 + let-chains，CI 使用 1.94 镜像）。
+
+```bash
+cargo run --release
+```
+
+交叉编译 Windows 单文件（与 CI 一致）：
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+# 产物：target/x86_64-pc-windows-gnu/release/takt.exe
+```
+
+## 使用
+
+### 配置 `config.toml`
+
+```toml
+[connection]
+ip_prefix = "192.168.10."
+default_port = 2222
+username = "dev"
+password = "your_password"
+identity_file = ""          # 可选：私钥路径，失败自动回退密码
+auto_reconnect = true
+reconnect_interval_secs = 3
+login_script = "scripts/login_sudo.lua"
+
+[transfer]
+sz_download_dir = "workspace/downloads"
+batch_firmware = ""         # 批次锁包固件路径
+batch_lock_enabled = false
+```
+
+### 配置 `commands.toml`
+
+```toml
+[[commands]]
+id = "cmd_001"
+group = "Diag"
+name = "Tail Vehicle Log"
+pinned = true
+action = { type = "send", text = "tail -f /var/log/vehicle.log", enter = true }
+
+[[commands]]
+id = "cmd_002"
+group = "Flash"
+name = "Batch Flash ECU"
+pinned = true
+action = { type = "lua", script = "scripts/batch_flash.lua" }
+```
+
+### 快捷键
+
+| 快捷键 | 作用 |
+| --- | --- |
+| `Ctrl+Shift+L` | 聚焦地址栏（短码 / IP） |
+| `Ctrl+T` / `Ctrl+W` | 新建 / 关闭标签 |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+1..9` | 切换标签 |
+| `Ctrl+K` | 聚焦命令抽屉搜索框，回车发送 |
+| `Ctrl+Shift+F` | 回滚缓冲区搜索 |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 字体缩放 / 重置 |
+| `F11` | 极简模式（只留终端画布与状态栏） |
+
+## Lua 工序脚本
+
+脚本放在 `scripts/`，由 `login_script` 或命令条目触发。宿主 API：
+
+| API | 说明 |
+| --- | --- |
+| `term.send(str)` / `term.send_line(str)` | 发送内容，后者补 `\r` |
+| `term.mark()` | 记录回显游标，配合等待使用 |
+| `term.wait_for(regex, timeout_ms)` | 在剥离 ANSI 的回显流上做尾部正则等待，返回匹配与捕获组，超时返回 `nil` |
+| `term.sleep(ms)` | 可被急停打断的等待 |
+| `xfer.rz_file(path)` / `xfer.sz_save([name])` | 静默上传本地文件 / 预置接收保存名 |
+| `session.ip()` / `session.wait_reconnect(timeout_ms)` | 当前主机 IP / 等待重连成功 |
+| `config.get(key)` | 读取配置项 |
+| `record.append_csv(path, dedup_key, cols)` | 带时间戳去重追加 CSV 台账 |
+| `clipboard.set(str)` | 写入剪贴板 |
+| `ui.status(msg)` / `ui.confirm(msg)` | 状态栏原地提示 / 状态栏原地确认 |
+
+示例（`scripts/batch_flash.lua` 节选）：
+
+```lua
+term.mark()
+term.send_line("rz -y")
+if not xfer.rz_file(config.get("batch_firmware")) then
+    error("firmware upload failed")
+end
+term.send_line("sync && reboot")
+session.wait_reconnect(60000)
+```
+
+仓库自带三个示例脚本：`login_sudo.lua`（登录自动提权）、`collect_ip.lua`（采集 eth0 IP/MAC 入台账）、`batch_flash.lua`（rz 刷写 + 等待重连）。
+
+## 开发
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+- 模块职责与公共接口见 `MODULE_MAP.md`
+- 产品规格与配色/布局约定见 `SPEC.md`
+- 工程纪律见 `AGENTS.md`
+
+## License
+
+[MIT](LICENSE)
