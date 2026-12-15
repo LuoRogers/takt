@@ -1,12 +1,14 @@
 # Takt
 
-面向汽车产线调试的纯原生 Rust SSH 终端。单文件绿色 `takt.exe`，无线程外的运行时依赖（无 WebView / JS / 外部 DLL），启动即用、不写注册表。
+通用的纯原生 Rust SSH 终端。单文件绿色 `takt.exe`，无运行时依赖（无 WebView / JS / 外部 DLL），启动即用、不写注册表。
 
 ![Takt](docs/demo.jpeg)
 
 ## 为什么需要 Takt
 
-产线刷写车机时，工程师要反复做同样的事：输末段数字连同一网段的机器、`sudo su` 提权、敲仓库里那几条命令、`rz` 传固件、记下 IP 台账。Takt 把这些动作固化成配置与 Lua 工序脚本，界面只保留终端本身，不弹模态框、不出现引导文案。
+连着一网段的几十台机器敲同样几步命令，是很多场景的日常：集群巡检、设备调试、值班排障、批量部署。烦的不是命令难，是重复：输末段数字连机器、`sudo su` 提权、敲仓库里那几条命令、`rz` / `sz` 传文件、记下 IP 台账。
+
+Takt 把这些重复动作固化成配置与 Lua 脚本，界面只保留终端本身：不弹模态框、不出现引导文案，也不绑定任何行业或协议场景。任何「一台台连着敲同样几步」的活都能用。
 
 ## 核心能力
 
@@ -15,8 +17,8 @@
 - **登录后自动执行（Login Hook）**：`login_script` 在连接与重连成功后自动运行，用于免密/自动提权、采集 IP。
 - **断线自动重连**：状态机提示 + 自动重试，重连后自动重跑 Login Hook。
 - **快捷命令抽屉**：`commands.toml` 百条命令按分组展示，`Ctrl+K` 搜索（名称与内容），星标置顶，支持单行直发、仅填不回车、运行 Lua 脚本、群发到所有已连接标签；界面内可增删改并实时回写。
-- **静默 ZModem 传输**：嗅探终端流自动接管 `rz` / `sz`；`sz` 直落下载目录，重名自动追加 `_YYYYMMDD_HHMMSS`；`rz` 常规走原生文件框，开启批次锁包或由脚本调用时直接喂锁定固件；`Ctrl+C` / 状态栏 `STOP` 可干净退出传输。
-- **无头 Lua 工序引擎**：`mlua`（Lua 5.4，vendored，静态编进 exe）执行产线工序，回显旁路镜像做正则等待，指令计数钩子保证死循环与阻塞等待都能毫秒级急停。
+- **静默 ZModem 传输**：嗅探终端流自动接管 `rz` / `sz`；`sz` 直落下载目录，重名自动追加 `_YYYYMMDD_HHMMSS`；`rz` 常规走原生文件框，开启批次锁定（预置一个固定文件）或由脚本调用时绕过弹窗直传；`Ctrl+C` / 状态栏 `STOP` 可干净退出传输。
+- **无头 Lua 自动化引擎**：`mlua`（Lua 5.4，vendored，静态编进 exe）执行自动化流程，回显旁路镜像做正则等待，指令计数钩子保证死循环与阻塞等待都能毫秒级急停。
 - **终端体验**：`alacritty_terminal` 网格内核，合批渲染、`Ctrl+Shift+F` 回滚搜索、双击选词/三击选行、`Ctrl+=/−/0` 缩放、Windows 中文 IME、右键粘贴、`Ctrl+C` 纯发 `SIGINT`。
 
 ## 安装
@@ -30,7 +32,7 @@ takt/
 ├── takt.exe
 ├── config.toml     # 首次启动自动生成
 ├── commands.toml   # 首次启动自动生成
-├── scripts/        # Lua 工序脚本（热读取）
+├── scripts/        # Lua 脚本（热读取）
 └── workspace/      # sz 下载文件与 ip_list.csv 台账
 ```
 
@@ -67,7 +69,7 @@ login_script = "scripts/login_sudo.lua"
 
 [transfer]
 sz_download_dir = "workspace/downloads"
-batch_firmware = ""         # 批次锁包固件路径
+batch_firmware = ""         # 批次锁定文件路径（rz 静默直传目标）
 batch_lock_enabled = false
 ```
 
@@ -76,15 +78,15 @@ batch_lock_enabled = false
 ```toml
 [[commands]]
 id = "cmd_001"
-group = "Diag"
-name = "Tail Vehicle Log"
+group = "Log"
+name = "Tail Syslog"
 pinned = true
-action = { type = "send", text = "tail -f /var/log/vehicle.log", enter = true }
+action = { type = "send", text = "tail -f /var/log/syslog", enter = true }
 
 [[commands]]
 id = "cmd_002"
-group = "Flash"
-name = "Batch Flash ECU"
+group = "Transfer"
+name = "Upload & Restart"
 pinned = true
 action = { type = "lua", script = "scripts/batch_flash.lua" }
 ```
@@ -101,7 +103,7 @@ action = { type = "lua", script = "scripts/batch_flash.lua" }
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 字体缩放 / 重置 |
 | `F11` | 极简模式（只留终端画布与状态栏） |
 
-## Lua 工序脚本
+## Lua 脚本
 
 脚本放在 `scripts/`，由 `login_script` 或命令条目触发。宿主 API：
 
@@ -118,19 +120,20 @@ action = { type = "lua", script = "scripts/batch_flash.lua" }
 | `clipboard.set(str)` | 写入剪贴板 |
 | `ui.status(msg)` / `ui.confirm(msg)` | 状态栏原地提示 / 状态栏原地确认 |
 
-示例（`scripts/batch_flash.lua` 节选）：
+示例（上传文件、重启并等待重连）：
 
 ```lua
+local file = config.get("batch_firmware") or ""
 term.mark()
 term.send_line("rz -y")
-if not xfer.rz_file(config.get("batch_firmware")) then
-    error("firmware upload failed")
+if not xfer.rz_file(file) then
+    error("upload failed")
 end
 term.send_line("sync && reboot")
 session.wait_reconnect(60000)
 ```
 
-仓库自带三个示例脚本：`login_sudo.lua`（登录自动提权）、`collect_ip.lua`（采集 eth0 IP/MAC 入台账）、`batch_flash.lua`（rz 刷写 + 等待重连）。
+仓库自带三个示例脚本：`login_sudo.lua`（登录自动提权）、`collect_ip.lua`（采集 eth0 IP/MAC 入台账）、`batch_flash.lua`（`rz` 上传 + 重启并等待重连），脚本名与内容都可按自己的场景随意改。
 
 ## 开发
 

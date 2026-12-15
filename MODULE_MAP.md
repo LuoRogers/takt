@@ -36,4 +36,4 @@
 - `terminal.rs`、`term_render.rs`、`term_search.rs` & `term_codec.rs`：合批终端渲染器（短锁快照、连续背景与 ASCII run 合批、Bold-as-Bright、删除线、3px 滚动条、搜索匹配高亮）、`Ctrl+Shift+F` 回滚缓冲区搜索浮层、终端画布 `CursorIcon::Text` 光标、双击选词 / 三击选行、`Ctrl+=/−/0` 缩放、Windows 中文 IME、全套 xterm 修饰键编码、右键粘贴与 `Ctrl+C` 纯发 `SIGINT`。
 
 ## `scripts/`
-- `login_sudo.lua` / `collect_ip.lua` / `batch_flash.lua`：开箱即用产线工序示例脚本。
+- `login_sudo.lua` / `collect_ip.lua` / `batch_flash.lua`：开箱即用的自动化示例脚本。

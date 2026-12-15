@@ -1,7 +1,7 @@
 [[commands]]
 id = "cmd_001"
 group = "Diag"
-name = "ECU Version"
+name = "System Version"
 pinned = false
 
 [commands.action]
@@ -11,13 +11,13 @@ enter = true
 
 [[commands]]
 id = "cmd_002"
-group = "Diag"
-name = "Tail Vehicle Log"
+group = "Log"
+name = "Tail Syslog"
 pinned = false
 
 [commands.action]
 type = "send"
-text = "tail -f /var/log/vehicle.log"
+text = "tail -f /var/log/syslog"
 enter = true
 
 [[commands]]
@@ -44,8 +44,8 @@ enter = false
 
 [[commands]]
 id = "cmd_005"
-group = "Flash"
-name = "Batch Flash ECU"
+group = "Transfer"
+name = "Upload & Restart"
 pinned = true
 
 [commands.action]
