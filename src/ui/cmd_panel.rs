@@ -5,12 +5,12 @@ use eframe::egui::{
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
-use crate::commands::{Action, CommandItem, collect_groups, filter_commands};
+use crate::commands::{Action, CommandItem, collect_groups, duplicate_command, filter_commands};
 use crate::ui::cmd_editor::{CmdEditorDraft, EditorOutcome, show_inline_editor};
 use crate::ui::terminal::BG_CANVAS;
 use crate::ui::top_bar::{
-    BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_IDLE, COLOR_ONLINE, TEXT_MUTED,
-    TEXT_PRIMARY,
+    BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
 
 const DRAWER_DEFAULT_WIDTH: f32 = 284.0;
@@ -26,6 +26,7 @@ pub struct CmdPanelState {
     pub broadcast: bool,
     pub focus_search_next: bool,
     pub editor: Option<CmdEditorDraft>,
+    pub renaming_group: Option<(String, String)>,
 }
 
 impl Default for CmdPanelState {
@@ -38,6 +39,7 @@ impl Default for CmdPanelState {
             broadcast: false,
             focus_search_next: false,
             editor: None,
+            renaming_group: None,
         }
     }
 }
@@ -48,6 +50,20 @@ pub enum CmdPanelAction {
     TogglePin(usize),
     Upsert(Option<usize>, CommandItem),
     Delete(usize),
+    MoveStep {
+        idx: usize,
+        group: Option<String>,
+        delta: i32,
+    },
+    MoveEdge {
+        idx: usize,
+        group: Option<String>,
+        to_top: bool,
+    },
+    RenameGroup {
+        old_name: String,
+        new_name: String,
+    },
     ReturnFocusToTerminal,
 }
 
@@ -99,10 +115,13 @@ pub fn show_cmd_panel(
                 output.action = search_action;
             }
 
-            show_group_and_tools_row(ui, commands, &groups, state);
+            let grp_action = show_group_and_tools_row(ui, commands, &groups, filtered.len(), state);
+            if !matches!(grp_action, CmdPanelAction::None) {
+                output.action = grp_action;
+            }
 
             if let Some(draft) = state.editor.as_mut() {
-                match show_inline_editor(ui, draft) {
+                match show_inline_editor(ui, draft, &groups) {
                     EditorOutcome::None => {}
                     EditorOutcome::Save(idx, item) => {
                         output.action = CmdPanelAction::Upsert(idx, item);
@@ -116,10 +135,31 @@ pub fn show_cmd_panel(
                 }
             }
 
+            let allow_reorder = state.search.trim().is_empty();
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
+                    if filtered.is_empty() {
+                        ui.add_space(16.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("无匹配命令").color(COLOR_IDLE).size(12.0));
+                            if !state.search.is_empty()
+                                && flat_btn(
+                                    ui,
+                                    "清空搜索",
+                                    COLOR_CYAN,
+                                    Color32::TRANSPARENT,
+                                    11.5,
+                                    [60.0, 22.0],
+                                )
+                                .clicked()
+                            {
+                                state.search.clear();
+                                state.selected_idx = 0;
+                            }
+                        });
+                    }
                     for (vis_idx, (orig_idx, item)) in filtered.iter().enumerate() {
                         let selected = vis_idx == state.selected_idx
                             && (search_focused || !state.search.is_empty());
@@ -127,8 +167,16 @@ pub fn show_cmd_panel(
                             &item.action,
                             Action::Lua { script } if running_lua == Some(script.as_path())
                         );
-                        let (row_action, hovered) =
-                            show_command_row(ui, *orig_idx, item, selected, is_running, state);
+                        let (row_action, hovered) = show_command_row(
+                            ui,
+                            commands,
+                            *orig_idx,
+                            item,
+                            selected,
+                            is_running,
+                            allow_reorder,
+                            state,
+                        );
                         if hovered {
                             output.hover_preview = Some(item.preview_text());
                         }
@@ -239,13 +287,25 @@ fn show_group_and_tools_row(
     ui: &mut egui::Ui,
     commands: &[CommandItem],
     groups: &[String],
+    filtered_len: usize,
     state: &mut CmdPanelState,
-) {
+) -> CmdPanelAction {
+    let mut action = CmdPanelAction::None;
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("分组").color(COLOR_IDLE).size(11.0).strong());
+            let header_text = if filtered_len == commands.len() {
+                format!("分组 ({})", commands.len())
+            } else {
+                format!("筛选 {filtered_len} / {}", commands.len())
+            };
+            ui.label(
+                RichText::new(header_text)
+                    .color(COLOR_IDLE)
+                    .size(11.0)
+                    .strong(),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
@@ -286,19 +346,93 @@ fn show_group_and_tools_row(
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-            if group_capsule(ui, "全部", state.selected_group.is_none()).clicked() {
+            if group_capsule(ui, "全部", state.selected_group.is_none())
+                .on_hover_text(format!("全部 · {} 条命令", commands.len()))
+                .clicked()
+            {
                 state.selected_group = None;
                 state.selected_idx = 0;
             }
             for group in groups {
                 let active = state.selected_group.as_deref() == Some(group.as_str());
-                if group_capsule(ui, group, active).clicked() {
+                let count = commands.iter().filter(|c| c.group == *group).count();
+                let resp = group_capsule(ui, group, active)
+                    .on_hover_text(format!("{group} · {count} 条（右键可重命名/新建）"));
+                if resp.clicked() {
                     state.selected_group = Some(group.clone());
                     state.selected_idx = 0;
                 }
+                resp.context_menu(|ui| {
+                    if row_menu_item(ui, "在此分组新建命令", TEXT_PRIMARY).clicked() {
+                        state.selected_group = Some(group.clone());
+                        state.editor = Some(CmdEditorDraft::new_empty(commands, Some(group)));
+                        ui.close();
+                    }
+                    if row_menu_item(ui, "重命名分组", TEXT_PRIMARY).clicked() {
+                        state.renaming_group = Some((group.clone(), group.clone()));
+                        ui.close();
+                    }
+                });
             }
         });
+
+        if let Some((old_name, mut draft_name)) = state.renaming_group.take() {
+            let mut keep = true;
+            Frame::NONE
+                .fill(BG_CANVAS)
+                .stroke(Stroke::new(1.0, INPUT_BORDER))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 88.0).max(70.0);
+                        let resp = ui.add(
+                            TextEdit::singleline(&mut draft_name)
+                                .frame(Frame::NONE)
+                                .desired_width(w)
+                                .font(egui::FontId::proportional(11.5))
+                                .text_color(TEXT_PRIMARY),
+                        );
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let esc = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+                        if esc {
+                            keep = false;
+                        } else if enter
+                            || flat_btn(ui, "确定", COLOR_CYAN, BG_HOVER, 11.0, [36.0, 20.0])
+                                .clicked()
+                        {
+                            let trimmed = draft_name.trim().to_string();
+                            if !trimmed.is_empty() && trimmed != old_name {
+                                if state.selected_group.as_deref() == Some(old_name.as_str()) {
+                                    state.selected_group = Some(trimmed.clone());
+                                }
+                                action = CmdPanelAction::RenameGroup {
+                                    old_name: old_name.clone(),
+                                    new_name: trimmed,
+                                };
+                            }
+                            keep = false;
+                        }
+                        if flat_btn(
+                            ui,
+                            "取消",
+                            TEXT_MUTED,
+                            Color32::TRANSPARENT,
+                            11.0,
+                            [34.0, 20.0],
+                        )
+                        .clicked()
+                        {
+                            keep = false;
+                        }
+                    });
+                });
+            if keep {
+                state.renaming_group = Some((old_name, draft_name));
+            }
+        }
     });
+    action
 }
 
 fn flat_btn(
@@ -362,12 +496,15 @@ fn group_capsule(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_command_row(
     ui: &mut egui::Ui,
+    commands: &[CommandItem],
     orig_idx: usize,
     item: &CommandItem,
     kb_selected: bool,
     is_running: bool,
+    allow_reorder: bool,
     state: &mut CmdPanelState,
 ) -> (CmdPanelAction, bool) {
     let avail_w = ui.available_width();
@@ -391,6 +528,74 @@ fn show_command_row(
     let mut action = CmdPanelAction::None;
     let mut star_clicked = false;
     let mut edit_clicked = false;
+    let mut move_delta: i32 = 0;
+    let cur_group = state.selected_group.clone();
+
+    resp.context_menu(|ui| {
+        if row_menu_item(ui, "执行", TEXT_PRIMARY).clicked() {
+            action = CmdPanelAction::Execute(orig_idx);
+            ui.close();
+        }
+        if row_menu_item(ui, "编辑", TEXT_PRIMARY).clicked() {
+            state.editor = Some(CmdEditorDraft::from_item(orig_idx, item));
+            ui.close();
+        }
+        if row_menu_item(ui, "复制一份", TEXT_PRIMARY).clicked() {
+            if let Some(copy) = duplicate_command(commands, orig_idx) {
+                state.editor = Some(CmdEditorDraft::from_new_item(&copy));
+            }
+            ui.close();
+        }
+        let pin_lbl = if item.pinned {
+            "取消置顶"
+        } else {
+            "置顶"
+        };
+        if row_menu_item(ui, pin_lbl, TEXT_PRIMARY).clicked() {
+            action = CmdPanelAction::TogglePin(orig_idx);
+            ui.close();
+        }
+        if allow_reorder {
+            ui.separator();
+            if row_menu_item(ui, "上移", TEXT_PRIMARY).clicked() {
+                action = CmdPanelAction::MoveStep {
+                    idx: orig_idx,
+                    group: cur_group.clone(),
+                    delta: -1,
+                };
+                ui.close();
+            }
+            if row_menu_item(ui, "下移", TEXT_PRIMARY).clicked() {
+                action = CmdPanelAction::MoveStep {
+                    idx: orig_idx,
+                    group: cur_group.clone(),
+                    delta: 1,
+                };
+                ui.close();
+            }
+            if row_menu_item(ui, "移到顶部", TEXT_PRIMARY).clicked() {
+                action = CmdPanelAction::MoveEdge {
+                    idx: orig_idx,
+                    group: cur_group.clone(),
+                    to_top: true,
+                };
+                ui.close();
+            }
+            if row_menu_item(ui, "移到底部", TEXT_PRIMARY).clicked() {
+                action = CmdPanelAction::MoveEdge {
+                    idx: orig_idx,
+                    group: cur_group.clone(),
+                    to_top: false,
+                };
+                ui.close();
+            }
+        }
+        ui.separator();
+        if row_menu_item(ui, "删除", COLOR_ERROR).clicked() {
+            action = CmdPanelAction::Delete(orig_idx);
+            ui.close();
+        }
+    });
 
     let inner_rect = rect.shrink2(Vec2::new(8.0, 0.0));
     let mut child_ui = ui.new_child(
@@ -398,7 +603,7 @@ fn show_command_row(
             .max_rect(inner_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    child_ui.spacing_mut().item_spacing.x = 7.0;
+    child_ui.spacing_mut().item_spacing.x = 6.0;
 
     let (star_char, star_color, star_tip) = if item.pinned {
         ("★", COLOR_CYAN, "取消置顶")
@@ -440,23 +645,62 @@ fn show_command_row(
     } else {
         Color32::from_rgb(0xC9, 0xD1, 0xD9)
     };
-    child_ui
-        .add(egui::Label::new(RichText::new(&item.name).color(name_color).size(12.5)).truncate());
+    let tools_reserve = if row_hovered {
+        if allow_reorder { 58.0 } else { 26.0 }
+    } else if rz_count > 0 {
+        26.0
+    } else {
+        0.0
+    };
+    let name_w = (child_ui.available_width() - tools_reserve).max(40.0);
+    child_ui.add_sized(
+        Vec2::new(name_w, ROW_HEIGHT),
+        egui::Label::new(RichText::new(&item.name).color(name_color).size(12.5)).truncate(),
+    );
 
     if row_hovered {
         child_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
             if flat_btn(
                 ui,
                 "···",
                 TEXT_MUTED,
                 Color32::TRANSPARENT,
                 12.0,
-                [22.0, 20.0],
+                [20.0, 20.0],
             )
             .on_hover_text("编辑命令")
             .clicked()
             {
                 edit_clicked = true;
+            }
+            if allow_reorder {
+                if flat_btn(
+                    ui,
+                    "↓",
+                    TEXT_MUTED,
+                    Color32::TRANSPARENT,
+                    11.5,
+                    [16.0, 20.0],
+                )
+                .on_hover_text("下移")
+                .clicked()
+                {
+                    move_delta = 1;
+                }
+                if flat_btn(
+                    ui,
+                    "↑",
+                    TEXT_MUTED,
+                    Color32::TRANSPARENT,
+                    11.5,
+                    [16.0, 20.0],
+                )
+                .on_hover_text("上移")
+                .clicked()
+                {
+                    move_delta = -1;
+                }
             }
         });
     } else if rz_count > 0 {
@@ -470,13 +714,31 @@ fn show_command_row(
         });
     }
 
-    if star_clicked {
-        action = CmdPanelAction::TogglePin(orig_idx);
-    } else if edit_clicked {
-        state.editor = Some(CmdEditorDraft::from_item(orig_idx, item));
-    } else if resp.clicked() {
-        action = CmdPanelAction::Execute(orig_idx);
+    if matches!(action, CmdPanelAction::None) {
+        if star_clicked {
+            action = CmdPanelAction::TogglePin(orig_idx);
+        } else if move_delta != 0 {
+            action = CmdPanelAction::MoveStep {
+                idx: orig_idx,
+                group: cur_group,
+                delta: move_delta,
+            };
+        } else if edit_clicked {
+            state.editor = Some(CmdEditorDraft::from_item(orig_idx, item));
+        } else if resp.clicked() {
+            action = CmdPanelAction::Execute(orig_idx);
+        }
     }
 
     (action, row_hovered)
+}
+
+fn row_menu_item(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(label).color(color).size(12.0))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .min_size(Vec2::new(118.0, 22.0)),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
 }

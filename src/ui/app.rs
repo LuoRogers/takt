@@ -5,7 +5,10 @@ use eframe::egui::{
     self, Button, Color32, CornerRadius, CursorIcon, Frame, Key, RichText, Stroke, Vec2,
 };
 
-use crate::commands::{COMMANDS_FILE_NAME, CommandItem, save as save_commands};
+use crate::commands::{
+    COMMANDS_FILE_NAME, CommandItem, move_command_edge, move_command_step, rename_group,
+    save as save_commands,
+};
 use crate::config::{
     AppConfig, CONFIG_FILE_NAME, IP_HISTORY_CSV_PATH, load_ip_history_csv, resolve_target,
     save as save_config,
@@ -246,6 +249,20 @@ impl TaktApp {
         self.connect_target(ctx, &host);
     }
 
+    fn move_tab(&mut self, idx: usize, delta: i32) {
+        let target = idx as i32 + delta;
+        if target < 0 || (target as usize) >= self.tabs.len() {
+            return;
+        }
+        let target = target as usize;
+        self.tabs.swap(idx, target);
+        if self.active_tab == idx {
+            self.active_tab = target;
+        } else if self.active_tab == target {
+            self.active_tab = idx;
+        }
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let mut toggle_zen = false;
         let mut focus_cmd_search = false;
@@ -258,6 +275,7 @@ impl TaktApp {
         let overlay_open = self.config_open
             || self.history_open
             || self.cmd_panel.editor.is_some()
+            || self.cmd_panel.renaming_group.is_some()
             || self.tabs[self.active_tab].terminal.is_search_open();
 
         ctx.input_mut(|i| {
@@ -435,6 +453,7 @@ impl eframe::App for TaktApp {
                     self.show_toast(&ctx, "已清空缓冲");
                 }
                 TopBarAction::ClearTab(_) => {}
+                TopBarAction::MoveTab(idx, delta) => self.move_tab(idx, delta),
                 TopBarAction::NewTab => self.add_new_tab(&ctx),
                 TopBarAction::ToggleCmdPanel => {
                     self.cmd_panel.open = !self.cmd_panel.open;
@@ -602,6 +621,22 @@ impl eframe::App for TaktApp {
                     if idx < self.commands.len() {
                         self.commands.remove(idx);
                         self.persist_commands(&ctx, "已删除");
+                    }
+                }
+                CmdPanelAction::MoveStep { idx, group, delta } => {
+                    if move_command_step(&mut self.commands, idx, group.as_deref(), delta) {
+                        self.persist_commands(&ctx, "已调整顺序");
+                    }
+                }
+                CmdPanelAction::MoveEdge { idx, group, to_top } => {
+                    if move_command_edge(&mut self.commands, idx, group.as_deref(), to_top) {
+                        self.persist_commands(&ctx, "已调整顺序");
+                    }
+                }
+                CmdPanelAction::RenameGroup { old_name, new_name } => {
+                    let n = rename_group(&mut self.commands, &old_name, &new_name);
+                    if n > 0 {
+                        self.persist_commands(&ctx, &format!("已重命名分组 ({n})"));
                     }
                 }
                 CmdPanelAction::ReturnFocusToTerminal => self.focus_terminal_next = true,

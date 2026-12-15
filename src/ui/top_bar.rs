@@ -38,6 +38,7 @@ pub enum TopBarAction {
     DuplicateTab(usize),
     ReconnectTab(usize),
     ClearTab(usize),
+    MoveTab(usize, i32),
     NewTab,
     ToggleCmdPanel,
     SaveConfig(AppConfig),
@@ -288,6 +289,17 @@ fn show_tab_pill(ui: &mut egui::Ui, idx: usize, tab: &TabVisual, tab_count: usiz
                 if ctx_menu_item(ui, "清空缓冲").clicked() {
                     action = TopBarAction::ClearTab(idx);
                     ui.close();
+                }
+                if tab_count > 1 {
+                    ui.separator();
+                    if idx > 0 && ctx_menu_item(ui, "左移标签").clicked() {
+                        action = TopBarAction::MoveTab(idx, -1);
+                        ui.close();
+                    }
+                    if idx + 1 < tab_count && ctx_menu_item(ui, "右移标签").clicked() {
+                        action = TopBarAction::MoveTab(idx, 1);
+                        ui.close();
+                    }
                 }
                 ui.separator();
                 if tab_count > 1 && ctx_menu_item(ui, "关闭其他标签").clicked() {

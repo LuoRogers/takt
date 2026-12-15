@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText,
+    self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, RichText,
     ScrollArea, Stroke, TextEdit, Vec2,
 };
 
@@ -16,6 +16,11 @@ use crate::ui::top_bar::{
 const EDITOR_BORDER: Color32 = Color32::from_rgb(0x2D, 0x33, 0x3F);
 const HINT_COLOR: Color32 = Color32::from_rgb(0x5C, 0x63, 0x70);
 
+enum PickerKind {
+    RzFiles(mpsc::Receiver<Option<Vec<PathBuf>>>),
+    LuaScript(mpsc::Receiver<Option<PathBuf>>),
+}
+
 pub struct CmdEditorDraft {
     pub edit_idx: Option<usize>,
     pub id: String,
@@ -27,7 +32,8 @@ pub struct CmdEditorDraft {
     pub enter: bool,
     pub rz_files: Vec<PathBuf>,
     pub error: Option<String>,
-    picker_rx: Option<mpsc::Receiver<Option<Vec<PathBuf>>>>,
+    confirm_delete: bool,
+    picker: Option<PickerKind>,
 }
 
 impl CmdEditorDraft {
@@ -35,7 +41,7 @@ impl CmdEditorDraft {
         Self {
             edit_idx: None,
             id: next_command_id(commands),
-            group: default_group.unwrap_or("诊断").to_string(),
+            group: default_group.unwrap_or("常用").to_string(),
             name: String::new(),
             pinned: false,
             is_lua: false,
@@ -43,7 +49,8 @@ impl CmdEditorDraft {
             enter: true,
             rz_files: Vec::new(),
             error: None,
-            picker_rx: None,
+            confirm_delete: false,
+            picker: None,
         }
     }
 
@@ -69,39 +76,72 @@ impl CmdEditorDraft {
             enter,
             rz_files,
             error: None,
-            picker_rx: None,
+            confirm_delete: false,
+            picker: None,
         }
     }
 
+    pub fn from_new_item(item: &CommandItem) -> Self {
+        let mut draft = Self::from_item(0, item);
+        draft.edit_idx = None;
+        draft
+    }
+
     fn poll_picker(&mut self) {
-        let Some(rx) = &self.picker_rx else {
+        let Some(picker) = &self.picker else {
             return;
         };
-        match rx.try_recv() {
-            Ok(Some(paths)) => {
-                for p in paths {
-                    if !self.rz_files.contains(&p) {
-                        self.rz_files.push(p);
+        match picker {
+            PickerKind::RzFiles(rx) => match rx.try_recv() {
+                Ok(Some(paths)) => {
+                    for p in paths {
+                        if !self.rz_files.contains(&p) {
+                            self.rz_files.push(p);
+                        }
                     }
+                    if !self.rz_files.is_empty() && self.body.trim().is_empty() {
+                        self.body = "rz -y".to_string();
+                    }
+                    self.picker = None;
                 }
-                if !self.rz_files.is_empty() && self.body.trim().is_empty() {
-                    self.body = "rz -y".to_string();
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.picker = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
+            PickerKind::LuaScript(rx) => match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.body = path.to_string_lossy().to_string();
+                    self.picker = None;
                 }
-                self.picker_rx = None;
-            }
-            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.picker_rx = None,
-            Err(mpsc::TryRecvError::Empty) => {}
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.picker = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
         }
     }
 
     fn spawn_rz_picker(&mut self, ctx: egui::Context) {
-        if self.picker_rx.is_some() {
+        if self.picker.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        self.picker_rx = Some(rx);
+        self.picker = Some(PickerKind::RzFiles(rx));
         std::thread::spawn(move || {
             let picked = rfd::FileDialog::new().pick_files();
+            if tx.send(picked).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_lua_picker(&mut self, ctx: egui::Context) {
+        if self.picker.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.picker = Some(PickerKind::LuaScript(rx));
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter("Lua 脚本", &["lua"])
+                .pick_file();
             if tx.send(picked).is_ok() {
                 ctx.request_repaint();
             }
@@ -149,8 +189,24 @@ pub enum EditorOutcome {
     Close,
 }
 
-pub fn show_inline_editor(ui: &mut egui::Ui, draft: &mut CmdEditorDraft) -> EditorOutcome {
+pub fn show_inline_editor(
+    ui: &mut egui::Ui,
+    draft: &mut CmdEditorDraft,
+    existing_groups: &[String],
+) -> EditorOutcome {
     draft.poll_picker();
+    if draft.picker.is_none()
+        && ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+    {
+        return EditorOutcome::Close;
+    }
+    let save_shortcut = draft.picker.is_none()
+        && ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Enter));
+
     let mut outcome = EditorOutcome::None;
 
     Frame::NONE
@@ -161,15 +217,49 @@ pub fn show_inline_editor(ui: &mut egui::Ui, draft: &mut CmdEditorDraft) -> Edit
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 7.0;
 
-            let title = if draft.edit_idx.is_some() {
-                "编辑命令"
-            } else {
-                "新建命令"
-            };
-            ui.label(RichText::new(title).color(HINT_COLOR).size(11.0).strong());
+            ui.horizontal(|ui| {
+                let title = if draft.edit_idx.is_some() {
+                    "编辑命令"
+                } else {
+                    "新建命令"
+                };
+                ui.label(RichText::new(title).color(HINT_COLOR).size(11.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Ctrl+Enter 保存 · Esc 取消")
+                            .color(HINT_COLOR)
+                            .size(10.0),
+                    );
+                });
+            });
 
             editor_row(ui, "名称", &mut draft.name, "查看系统日志");
-            editor_row(ui, "分组", &mut draft.group, "诊断");
+            editor_row(ui, "分组", &mut draft.group, "常用");
+            if !existing_groups.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for g in existing_groups {
+                        let active = draft.group.trim() == g;
+                        let (bg, fg) = if active {
+                            (BG_HOVER, COLOR_CYAN)
+                        } else {
+                            (BG_BAR, TEXT_MUTED)
+                        };
+                        let chip = Button::new(RichText::new(g).color(fg).size(10.5))
+                            .fill(bg)
+                            .stroke(Stroke::new(1.0, EDITOR_BORDER))
+                            .corner_radius(CornerRadius::same(3))
+                            .min_size(Vec2::new(0.0, 18.0));
+                        if ui
+                            .add(chip)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            draft.group = g.clone();
+                        }
+                    }
+                });
+            }
 
             ui.horizontal(|ui| {
                 ui.add_sized(
@@ -185,7 +275,45 @@ pub fn show_inline_editor(ui: &mut egui::Ui, draft: &mut CmdEditorDraft) -> Edit
             });
 
             if draft.is_lua {
-                editor_row(ui, "脚本", &mut draft.body, "scripts/batch_flash.lua");
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        Vec2::new(42.0, 22.0),
+                        egui::Label::new(RichText::new("脚本").color(TEXT_MUTED).size(12.0)),
+                    );
+                    let w = (ui.available_width() - 46.0).max(80.0);
+                    Frame::NONE
+                        .fill(BG_BAR)
+                        .stroke(Stroke::new(1.0, EDITOR_BORDER))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(7, 4))
+                        .show(ui, |ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut draft.body)
+                                    .frame(Frame::NONE)
+                                    .desired_width(w)
+                                    .hint_text(
+                                        RichText::new("scripts/batch_flash.lua")
+                                            .color(HINT_COLOR)
+                                            .size(11.5),
+                                    )
+                                    .font(egui::FontId::monospace(11.5))
+                                    .text_color(TEXT_PRIMARY),
+                            );
+                        });
+                    let browse = Button::new(RichText::new("…").color(TEXT_PRIMARY).size(12.0))
+                        .fill(BG_HOVER)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(Vec2::new(26.0, 22.0));
+                    if ui
+                        .add(browse)
+                        .on_hover_text("浏览 Lua 脚本...")
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        draft.spawn_lua_picker(ui.ctx().clone());
+                    }
+                });
             } else {
                 multiline_editor_row(
                     ui,
@@ -204,16 +332,31 @@ pub fn show_inline_editor(ui: &mut egui::Ui, draft: &mut CmdEditorDraft) -> Edit
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 if let Some(idx) = draft.edit_idx {
-                    let del_btn = Button::new(RichText::new("删除").color(COLOR_ERROR).size(12.0))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .min_size(Vec2::new(0.0, 24.0));
+                    let (del_text, del_bg) = if draft.confirm_delete {
+                        ("确认删除?", Color32::from_rgb(0x3B, 0x1E, 0x22))
+                    } else {
+                        ("删除", Color32::TRANSPARENT)
+                    };
+                    let del_btn = Button::new(
+                        RichText::new(del_text)
+                            .color(COLOR_ERROR)
+                            .size(12.0)
+                            .strong(),
+                    )
+                    .fill(del_bg)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(Vec2::new(0.0, 24.0));
                     if ui
                         .add(del_btn)
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                     {
-                        outcome = EditorOutcome::Delete(idx);
+                        if draft.confirm_delete {
+                            outcome = EditorOutcome::Delete(idx);
+                        } else {
+                            draft.confirm_delete = true;
+                        }
                     }
                 }
 
@@ -229,10 +372,11 @@ pub fn show_inline_editor(ui: &mut egui::Ui, draft: &mut CmdEditorDraft) -> Edit
                     .stroke(Stroke::new(1.0, EDITOR_BORDER))
                     .corner_radius(CornerRadius::same(4))
                     .min_size(Vec2::new(56.0, 24.0));
-                    if ui
-                        .add(save_btn)
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
+                    if save_shortcut
+                        || ui
+                            .add(save_btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
                     {
                         match draft.build() {
                             Ok(item) => outcome = EditorOutcome::Save(draft.edit_idx, item),

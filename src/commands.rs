@@ -192,13 +192,95 @@ pub fn next_command_id(commands: &[CommandItem]) -> String {
     }
 }
 
+pub fn move_command_step(
+    commands: &mut [CommandItem],
+    orig_idx: usize,
+    group_filter: Option<&str>,
+    delta: i32,
+) -> bool {
+    let Some(cur) = commands.get(orig_idx) else {
+        return false;
+    };
+    let pinned = cur.pinned;
+    let matches_scope =
+        |item: &CommandItem| item.pinned == pinned && group_filter.is_none_or(|g| item.group == g);
+
+    let target = if delta < 0 {
+        (0..orig_idx).rev().find(|&i| matches_scope(&commands[i]))
+    } else if delta > 0 {
+        ((orig_idx + 1)..commands.len()).find(|&i| matches_scope(&commands[i]))
+    } else {
+        None
+    };
+
+    if let Some(other) = target {
+        commands.swap(orig_idx, other);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn move_command_edge(
+    commands: &mut Vec<CommandItem>,
+    orig_idx: usize,
+    group_filter: Option<&str>,
+    to_top: bool,
+) -> bool {
+    let Some(cur) = commands.get(orig_idx) else {
+        return false;
+    };
+    let pinned = cur.pinned;
+    let matches_scope =
+        |item: &CommandItem| item.pinned == pinned && group_filter.is_none_or(|g| item.group == g);
+
+    let target = if to_top {
+        (0..orig_idx).find(|&i| matches_scope(&commands[i]))
+    } else {
+        ((orig_idx + 1)..commands.len())
+            .rev()
+            .find(|&i| matches_scope(&commands[i]))
+    };
+
+    let Some(dest) = target else {
+        return false;
+    };
+    let item = commands.remove(orig_idx);
+    commands.insert(dest, item);
+    true
+}
+
+pub fn duplicate_command(commands: &[CommandItem], orig_idx: usize) -> Option<CommandItem> {
+    let src = commands.get(orig_idx)?;
+    let mut copy = src.clone();
+    copy.id = next_command_id(commands);
+    copy.name = format!("{} (副本)", src.name);
+    Some(copy)
+}
+
+pub fn rename_group(commands: &mut [CommandItem], old_group: &str, new_group: &str) -> usize {
+    let new_name = new_group.trim();
+    if new_name.is_empty() || new_name == old_group {
+        return 0;
+    }
+    let mut count = 0;
+    for item in commands.iter_mut() {
+        if item.group == old_group {
+            item.group = new_name.to_string();
+            count += 1;
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::{
         Action, CommandItem, CommandsFile, DEFAULT_COMMANDS_TEMPLATE, collect_groups,
-        filter_commands, next_command_id,
+        duplicate_command, filter_commands, move_command_edge, move_command_step, next_command_id,
+        rename_group,
     };
 
     fn sample_commands() -> Vec<CommandItem> {
@@ -313,5 +395,32 @@ mod tests {
         );
         let hits = filter_commands(&parsed.commands, None, "calib.json");
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn reorders_duplicates_and_renames_groups_cleanly() {
+        let mut cmds = sample_commands();
+        // cmd_001 (Diag, unpinned) & cmd_004 (Diag, unpinned)
+        assert!(move_command_step(&mut cmds, 3, Some("Diag"), -1));
+        let diag_ids: Vec<&str> = filter_commands(&cmds, Some("Diag"), "")
+            .into_iter()
+            .map(|(_, c)| c.id.as_str())
+            .collect();
+        assert_eq!(diag_ids, vec!["cmd_004", "cmd_001"]);
+
+        assert!(move_command_edge(&mut cmds, 0, Some("Diag"), false));
+        let diag_ids2: Vec<&str> = filter_commands(&cmds, Some("Diag"), "")
+            .into_iter()
+            .map(|(_, c)| c.id.as_str())
+            .collect();
+        assert_eq!(diag_ids2, vec!["cmd_001", "cmd_004"]);
+
+        let dup = duplicate_command(&cmds, 0).expect("duplicate");
+        assert_eq!(dup.id, "cmd_005");
+        assert!(dup.name.ends_with("(副本)"));
+
+        let renamed = rename_group(&mut cmds, "Diag", "诊断");
+        assert_eq!(renamed, 2);
+        assert_eq!(filter_commands(&cmds, Some("诊断"), "").len(), 2);
     }
 }
