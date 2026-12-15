@@ -22,7 +22,7 @@ pub(crate) struct RenderCell {
 pub(crate) struct RenderSnapshot {
     cells: Vec<RenderCell>,
     cursor_pos: Option<(usize, usize)>,
-    display_offset: i32,
+    pub(crate) display_offset: i32,
     history_size: usize,
 }
 

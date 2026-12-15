@@ -10,3 +10,6 @@ pub mod term_render;
 pub mod term_search;
 pub mod terminal;
 pub mod top_bar;
+pub mod welcome;
+pub mod widgets;
+pub mod window_frame;

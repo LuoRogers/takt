@@ -45,6 +45,7 @@ fn main() -> eframe::Result {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Takt")
+        .with_decorations(false)
         .with_inner_size([1120.0, 720.0])
         .with_min_inner_size([640.0, 400.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
@@ -105,8 +106,8 @@ fn configure_theme(ctx: &egui::Context) {
     visuals.widgets.active.bg_stroke = Stroke::NONE;
     visuals.widgets.active.expansion = 0.0;
 
-    visuals.selection.bg_fill = BG_HOVER;
-    visuals.selection.stroke = Stroke::NONE;
+    visuals.selection.bg_fill = Color32::from_rgb(0x26, 0x4F, 0x78);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0xE6, 0xED, 0xF3));
     visuals.window_stroke = Stroke::new(1.0, popup_border);
 
     ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
@@ -190,7 +191,10 @@ fn load_first_existing_font(candidates: &[(&str, PathBuf)]) -> Option<(String, V
 #[cfg(target_os = "windows")]
 fn apply_win11_dark_titlebar(cc: &eframe::CreationContext<'_>) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    };
 
     let Ok(handle) = cc.window_handle() else {
         return;
@@ -212,6 +216,22 @@ fn apply_win11_dark_titlebar(cc: &eframe::CreationContext<'_>) {
     };
     if hr < 0 {
         eprintln!("DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE) failed: 0x{hr:08x}");
+    }
+
+    let corner_pref: i32 = DWMWCP_ROUND;
+    // SAFETY: `corner_pref` is a valid 4-byte DWM_WINDOW_CORNER_PREFERENCE enum value.
+    let hr_corner = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&raw const corner_pref).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if hr_corner < 0 {
+        eprintln!(
+            "DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE) failed: 0x{hr_corner:08x}"
+        );
     }
 }
 

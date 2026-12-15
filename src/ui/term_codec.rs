@@ -3,8 +3,79 @@ use eframe::egui::{Color32, Key, Modifiers};
 
 pub const BG_CANVAS: Color32 = Color32::from_rgb(0x11, 0x13, 0x17);
 pub const FG_DEFAULT: Color32 = Color32::from_rgb(0xD8, 0xDE, 0xE9);
-pub const SELECTION_BG: Color32 = Color32::from_rgb(0x28, 0x33, 0x44);
+pub const SELECTION_BG: Color32 = Color32::from_rgb(0x26, 0x4F, 0x78);
 pub const CURSOR_BG: Color32 = Color32::from_rgb(0xD8, 0xDE, 0xE9);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseBtn {
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEvent {
+    Press(MouseBtn),
+    Release(MouseBtn),
+    Move(Option<MouseBtn>),
+    WheelUp,
+    WheelDown,
+}
+
+pub fn encode_mouse_event(
+    event: MouseEvent,
+    col_zero_based: usize,
+    row_zero_based: usize,
+    modifiers: Modifiers,
+    sgr: bool,
+) -> Option<Vec<u8>> {
+    let mut mod_bits = 0u8;
+    if modifiers.shift {
+        mod_bits |= 4;
+    }
+    if modifiers.alt {
+        mod_bits |= 8;
+    }
+    if modifiers.ctrl {
+        mod_bits |= 16;
+    }
+
+    let btn_code = |b: MouseBtn| match b {
+        MouseBtn::Left => 0u8,
+        MouseBtn::Middle => 1u8,
+        MouseBtn::Right => 2u8,
+    };
+
+    let (cb, is_release) = match event {
+        MouseEvent::Press(b) => (btn_code(b) | mod_bits, false),
+        MouseEvent::Release(b) => (if sgr { btn_code(b) } else { 3 } | mod_bits, true),
+        MouseEvent::Move(b) => {
+            let base = b.map_or(3, btn_code);
+            (base | 32 | mod_bits, false)
+        }
+        MouseEvent::WheelUp => (64 | mod_bits, false),
+        MouseEvent::WheelDown => (65 | mod_bits, false),
+    };
+
+    let col = col_zero_based + 1;
+    let row = row_zero_based + 1;
+
+    if sgr {
+        let suffix = if is_release { 'm' } else { 'M' };
+        Some(format!("\x1b[<{cb};{col};{row}{suffix}").into_bytes())
+    } else if col <= 223 && row <= 223 {
+        Some(vec![
+            0x1b,
+            b'[',
+            b'M',
+            32u8.saturating_add(cb),
+            32u8.saturating_add(col as u8),
+            32u8.saturating_add(row as u8),
+        ])
+    } else {
+        None
+    }
+}
 
 pub fn format_paste_bytes(raw: &str, bracketed: bool) -> Vec<u8> {
     let normalized = raw.replace("\r\n", "\r").replace('\n', "\r");
@@ -297,7 +368,7 @@ fn indexed_color(idx: u8) -> Color32 {
 mod tests {
     use eframe::egui::{Key, Modifiers};
 
-    use super::{encode_key, format_paste_bytes};
+    use super::{MouseBtn, MouseEvent, encode_key, encode_mouse_event, format_paste_bytes};
 
     #[test]
     fn normalizes_crlf_and_lf_to_cr() {
@@ -325,6 +396,44 @@ mod tests {
         assert_eq!(
             encode_key(Key::B, Modifiers::ALT, false),
             Some(b"\x1bb".to_vec())
+        );
+    }
+
+    #[test]
+    fn encodes_sgr_and_legacy_mouse_events() {
+        assert_eq!(
+            encode_mouse_event(
+                MouseEvent::Press(MouseBtn::Left),
+                9,
+                4,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<0;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                MouseEvent::Release(MouseBtn::Left),
+                9,
+                4,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<0;10;5m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(MouseEvent::WheelUp, 0, 0, Modifiers::CTRL, true),
+            Some(b"\x1b[<80;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                MouseEvent::Press(MouseBtn::Right),
+                0,
+                0,
+                Modifiers::NONE,
+                false
+            ),
+            Some(vec![0x1b, b'[', b'M', 34, 33, 33])
         );
     }
 }

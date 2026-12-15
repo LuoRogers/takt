@@ -6,9 +6,11 @@ use eframe::egui::{self, CursorIcon, EventFilter, FontId, ImeEvent, Key, Pos2, R
 
 use crate::ssh_session::{SshSessionHandle, lock_term};
 pub use crate::ui::term_codec::BG_CANVAS;
-use crate::ui::term_codec::{encode_key, format_paste_bytes};
+use crate::ui::term_codec::{
+    MouseBtn, MouseEvent, encode_key, encode_mouse_event, format_paste_bytes,
+};
 use crate::ui::term_render::{capture_snapshot, paint_snapshot};
-use crate::ui::term_search::{TermSearchState, show_search_overlay};
+use crate::ui::term_search::{TermSearchState, show_scroll_bottom_pill, show_search_overlay};
 
 const PADDING_X: f32 = 12.0;
 const PADDING_Y: f32 = 10.0;
@@ -28,6 +30,7 @@ pub struct TerminalView {
     rows: u16,
     font_size: f32,
     scroll_accum: f32,
+    last_mouse_cell: Option<(usize, usize)>,
     search: TermSearchState,
     clipboard: Option<arboard::Clipboard>,
 }
@@ -39,6 +42,7 @@ impl TerminalView {
             rows,
             font_size: DEFAULT_FONT_SIZE,
             scroll_accum: 0.0,
+            last_mouse_cell: None,
             search: TermSearchState::default(),
             clipboard: arboard::Clipboard::new().ok(),
         }
@@ -79,12 +83,23 @@ impl TerminalView {
         let mut outcome = TerminalOutcome::default();
         let avail = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-        let response = response.on_hover_cursor(CursorIcon::Text);
+        let mouse_reporting = {
+            let term = lock_term(session.term());
+            term.mode().intersects(TermMode::MOUSE_MODE)
+        };
+        let shift_held = ui.input(|i| i.modifiers.shift);
+        let cursor_icon = if mouse_reporting && !shift_held {
+            CursorIcon::Default
+        } else {
+            CursorIcon::Text
+        };
+        let response = response.on_hover_cursor(cursor_icon);
 
         if request_focus
             || response.clicked()
             || response.secondary_clicked()
             || response.drag_started()
+            || (response.hovered() && ui.input(|i| i.pointer.any_pressed()))
         {
             response.request_focus();
         }
@@ -154,7 +169,9 @@ impl TerminalView {
             &snap,
         );
 
-        if show_search_overlay(ui, rect, &mut self.search, session) {
+        if show_search_overlay(ui, rect, &mut self.search, session)
+            || show_scroll_bottom_pill(ui, rect, snap.display_offset, session)
+        {
             response.request_focus();
         }
 
@@ -186,6 +203,29 @@ impl TerminalView {
         session: &SshSessionHandle,
         outcome: &mut TerminalOutcome,
     ) {
+        let (mode, tcols, trows) = {
+            let term = lock_term(session.term());
+            (*term.mode(), term.columns(), term.screen_lines())
+        };
+        let shift_held = ui.input(|i| i.modifiers.shift);
+
+        if mode.intersects(TermMode::MOUSE_MODE) && !shift_held {
+            self.handle_remote_mouse(
+                ui,
+                response,
+                inner_rect,
+                cell_width,
+                cell_height,
+                tcols,
+                trows,
+                mode,
+                session,
+                outcome,
+            );
+            return;
+        }
+        self.last_mouse_cell = None;
+
         if response.hovered() {
             let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll_y.abs() > 0.01 {
@@ -193,8 +233,32 @@ impl TerminalView {
                 let lines = (self.scroll_accum / cell_height).trunc() as i32;
                 if lines != 0 {
                     self.scroll_accum -= (lines as f32) * cell_height;
-                    let mut term = lock_term(session.term());
-                    term.scroll_display(Scroll::Delta(lines));
+                    if mode.contains(TermMode::ALT_SCREEN)
+                        && mode.contains(TermMode::ALTERNATE_SCROLL)
+                    {
+                        let seq: &[u8] = if lines > 0 {
+                            if mode.contains(TermMode::APP_CURSOR) {
+                                b"\x1bOA"
+                            } else {
+                                b"\x1b[A"
+                            }
+                        } else if mode.contains(TermMode::APP_CURSOR) {
+                            b"\x1bOB"
+                        } else {
+                            b"\x1b[B"
+                        };
+                        let count = lines.unsigned_abs().min(10);
+                        let mut buf = Vec::with_capacity(seq.len() * count as usize);
+                        for _ in 0..count {
+                            buf.extend_from_slice(seq);
+                        }
+                        if let Err(err) = session.send_bytes(buf) {
+                            outcome.error = Some(err);
+                        }
+                    } else {
+                        let mut term = lock_term(session.term());
+                        term.scroll_display(Scroll::Delta(lines));
+                    }
                 }
             } else {
                 self.scroll_accum = 0.0;
@@ -291,6 +355,124 @@ impl TerminalView {
                 Ok(_) => {}
                 Err(err) => outcome.error = Some(err),
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_remote_mouse(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        inner_rect: Rect,
+        cell_width: f32,
+        cell_height: f32,
+        cols: usize,
+        rows: usize,
+        mode: TermMode,
+        session: &SshSessionHandle,
+        outcome: &mut TerminalOutcome,
+    ) {
+        let sgr = mode.contains(TermMode::SGR_MOUSE);
+        let rect = response.rect;
+
+        let to_cell = |pos: Pos2| -> (usize, usize) {
+            let col = (((pos.x - inner_rect.min.x) / cell_width).floor() as isize)
+                .clamp(0, cols.saturating_sub(1) as isize) as usize;
+            let row = (((pos.y - inner_rect.min.y) / cell_height).floor() as isize)
+                .clamp(0, rows.saturating_sub(1) as isize) as usize;
+            (col, row)
+        };
+
+        let events = ui.input(|i| i.events.clone());
+        let mut out_bytes = Vec::new();
+        for ev in &events {
+            if let egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            } = ev
+            {
+                if !rect.contains(*pos) {
+                    continue;
+                }
+                let btn = match button {
+                    egui::PointerButton::Primary => MouseBtn::Left,
+                    egui::PointerButton::Middle => MouseBtn::Middle,
+                    egui::PointerButton::Secondary => MouseBtn::Right,
+                    _ => continue,
+                };
+                let (col, row) = to_cell(*pos);
+                let kind = if *pressed {
+                    self.last_mouse_cell = Some((col, row));
+                    MouseEvent::Press(btn)
+                } else {
+                    self.last_mouse_cell = None;
+                    MouseEvent::Release(btn)
+                };
+                if let Some(bytes) = encode_mouse_event(kind, col, row, *modifiers, sgr) {
+                    out_bytes.extend_from_slice(&bytes);
+                }
+            }
+        }
+
+        if response.hovered() {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 0.01 {
+                self.scroll_accum += scroll_y;
+                let lines = (self.scroll_accum / cell_height).trunc() as i32;
+                if lines != 0 {
+                    self.scroll_accum -= (lines as f32) * cell_height;
+                    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                        let (col, row) = to_cell(pos);
+                        let mods = ui.input(|i| i.modifiers);
+                        let kind = if lines > 0 {
+                            MouseEvent::WheelUp
+                        } else {
+                            MouseEvent::WheelDown
+                        };
+                        for _ in 0..lines.unsigned_abs().min(8) {
+                            if let Some(bytes) = encode_mouse_event(kind, col, row, mods, sgr) {
+                                out_bytes.extend_from_slice(&bytes);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.scroll_accum = 0.0;
+            }
+
+            let held_btn = ui.input(|i| {
+                if i.pointer.primary_down() {
+                    Some(MouseBtn::Left)
+                } else if i.pointer.middle_down() {
+                    Some(MouseBtn::Middle)
+                } else if i.pointer.secondary_down() {
+                    Some(MouseBtn::Right)
+                } else {
+                    None
+                }
+            });
+            let report_motion = mode.contains(TermMode::MOUSE_MOTION)
+                || (mode.contains(TermMode::MOUSE_DRAG) && held_btn.is_some());
+            if report_motion && let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                let cell = to_cell(pos);
+                if self.last_mouse_cell != Some(cell) {
+                    self.last_mouse_cell = Some(cell);
+                    let mods = ui.input(|i| i.modifiers);
+                    if let Some(bytes) =
+                        encode_mouse_event(MouseEvent::Move(held_btn), cell.0, cell.1, mods, sgr)
+                    {
+                        out_bytes.extend_from_slice(&bytes);
+                    }
+                }
+            }
+        }
+
+        if !out_bytes.is_empty()
+            && let Err(err) = session.send_bytes(out_bytes)
+        {
+            outcome.error = Some(err);
         }
     }
 

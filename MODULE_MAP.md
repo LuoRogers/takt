@@ -28,12 +28,16 @@
 
 ## `src/ui/`
 - `mod.rs`：UI 模块导出。
-- `app.rs`：`TaktApp` 主窗口骨架、多标签与快捷键（`Ctrl+Shift+F` 搜索、`Ctrl+Shift+L` 地址栏、`Ctrl+K` 命令、`Ctrl+T` 新建、`Ctrl+W` 关闭、`Ctrl+Tab`/`Ctrl+1..9` 切换、`F11` Zen）、空闲标签快捷连接视图与配置热同步。
+- `icons.rs`：统一抗锯齿矢量图标库（加号/关闭/上下箭头/三点/搜索/群发/滑块/电源/刷新/录制/急停/侧边栏/五角星/眼睛/文件夹/连接箭头/回底箭头/终端徽标/时钟）及 `icon_btn`。
+- `widgets.rs`：商业级 UI 设计原语与色彩令牌（聚焦冷青高亮输入框 `input_frame`、发丝分隔线 `hairline_h`/`hairline_v`、品牌冷青主按钮 `primary_btn`、幽灵按钮 `ghost_btn`、现代滑动开关 `toggle_switch`、分段控制器 `segmented_two`、投影浮层 `popover_frame`、统一右键菜单项 `menu_item`、键帽 `kbd_chip`、微胶囊 `badge_pill` 与呼吸脉冲 `pulse_alpha`）。
+- `welcome.rs`：空闲标签商业级欢迎页（矢量终端徽标、当前连接配置直达入口、居中快速连接输入条、2 列最近连接卡片与键帽快捷键速查）。
+- `window_frame.rs`：无边框窗口框架控制（8 方向边缘/角落缩放与光标切换、非最大化 1px 外描边、标题栏拖拽与双击最大化、Windows 风格最小化/最大化还原/关闭矢量三键）。
+- `app.rs`：`TaktApp` 主窗口骨架、多标签与快捷键（`Ctrl+Shift+F` 搜索、`Ctrl+Shift+L` 地址栏、`Ctrl+K` 命令、`Ctrl+T` 新建、`Ctrl+W` 关闭、`Ctrl+Tab`/`Ctrl+1..9` 切换、`F11` Zen）与配置热同步。
 - `session_actions.rs`：`TabSession`（含单标签 `last_error` 与实时尺寸）、Login Hook 自动触发保护、单发/群发命令与 Lua 派发、`poll_all_tabs`、`stop_active`。
-- `top_bar.rs` & `settings_popover.rs`：`34px` 合并栏（水平滚动标签条、独立无遮挡矢量 `×` 关闭按钮、标签右键菜单「复制/重连/清屏/关闭其他/关闭」、地址栏前缀 `Text` 光标与悬停提示）、`⚙` 投影浮层（含 `SSH Key` 路径选择、密码显隐、自绘矢量 `toggle_checkbox`、`Esc` 消费与异步 `FirmwareLockWatcher`）。
-- `status_bar.rs`：`24px` 常态 / `20px` Zen Mode / 原地 `ui.confirm` / `Lua · <脚本名>` + 叠加冷青进度条与暗红 `STOP` 急停按钮，右侧集成终端行列尺寸（`cols×rows`）、可点击重置的缩放比例与一键 `Log` 会话录制开关。
-- `cmd_panel.rs` & `cmd_editor.rs`：右侧可折叠抽屉（层级感知悬停防跨弹层光标穿透、`Ctrl+K` 键盘流自动滚动可见、星标同步编辑器草稿、群发保护）及卡片式内联编辑器。
-- `terminal.rs`、`term_render.rs`、`term_search.rs` & `term_codec.rs`：合批终端渲染器（短锁快照、连续背景与 ASCII run 合批、Bold-as-Bright、删除线、3px 滚动条、搜索匹配高亮）、`Ctrl+Shift+F` 回滚缓冲区搜索浮层、终端画布 `CursorIcon::Text` 光标、双击选词 / 三击选行、`Ctrl+=/−/0` 缩放、Windows 中文 IME、全套 xterm 修饰键编码、右键粘贴与 `Ctrl+C` 纯发 `SIGINT`。
+- `top_bar.rs` & `settings_popover.rs`：`38px` 合并栏（矢量品牌徽标、聚焦高亮短码地址栏与一键连接箭头、带投影的历史连接浮层、水平滚动标签条、激活底边高亮指示条、连接中呼吸脉冲点、独立矢量 `×` 与右键菜单）、带标题栏与现代滑动开关/矢量眼睛/文件夹图标的设置浮层（支持 `Ctrl+Enter` 保存）及异步 `FirmwareLockWatcher`。
+- `status_bar.rs`：`26px` 常态 / `22px` Zen Mode / 原地 `ui.confirm` / `Lua · <脚本名>` + 叠加冷青进度条与暗红急停按钮，通过 `Sides::shrink_left` 隔离左右区，右侧集成 `cols×rows`、缩放重置、`REC` 录制胶囊、重连与断开矢量按钮。
+- `cmd_panel.rs` & `cmd_editor.rs`：右侧可折叠抽屉（聚焦搜索框、固定尺寸防抖分组胶囊、矢量五角星、`RUN`/`LUA`/`↑N` 微胶囊、悬停独立 `↑`/`↓`/`···` 工具条与层级感知悬停）及带分段控制器、滑动开关、多行命令与多文件 `rz` 绑定的内联编辑器。
+- `terminal.rs`、`term_render.rs`、`term_search.rs` & `term_codec.rs`：合批终端渲染器（短锁快照、连续背景与 ASCII run 合批、Bold-as-Bright、删除线、3px 滚动条、搜索匹配高亮）、`Ctrl+Shift+F` 回滚缓冲区搜索浮层、历史回看右下角「回到底部」悬浮胶囊、终端画布 `CursorIcon::Text` 光标、双击选词 / 三击选行、`Ctrl+=/−/0` 缩放、Windows 中文 IME、全套 xterm 修饰键编码、右键粘贴与 `Ctrl+C` 纯发 `SIGINT`。
 
 ## `scripts/`
 - `login_sudo.lua` / `collect_ip.lua` / `batch_flash.lua`：开箱即用的自动化示例脚本。

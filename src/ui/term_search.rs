@@ -3,19 +3,22 @@ use alacritty_terminal::index::Line;
 use alacritty_terminal::term::cell::Flags;
 use eframe::egui::{
     self, Area, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Order, Pos2,
-    Rect, RichText, Shadow, Stroke, TextEdit, Vec2,
+    Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
 use crate::ssh_session::{SshSessionHandle, lock_term};
-use crate::ui::icons::{icon_btn, paint_chevron_down, paint_chevron_up, paint_cross};
+use crate::ui::icons::{
+    icon_btn, paint_arrow_down, paint_chevron_down, paint_chevron_up, paint_cross, paint_search,
+};
 use crate::ui::terminal::BG_CANVAS;
 use crate::ui::top_bar::{
-    BG_HOVER, COLOR_CONNECTING, COLOR_ERROR, COLOR_IDLE, TEXT_MUTED, TEXT_PRIMARY,
+    BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, TEXT_MUTED, TEXT_PRIMARY,
+};
+use crate::ui::widgets::{
+    BORDER_FOCUS, BORDER_POPOVER, SURFACE_ELEVATED, input_frame, popover_frame,
 };
 
-const BAR_BG: Color32 = Color32::from_rgb(0x1C, 0x20, 0x27);
-const BAR_BORDER: Color32 = Color32::from_rgb(0x2D, 0x33, 0x3F);
-const BAR_WIDTH: f32 = 310.0;
+const BAR_WIDTH: f32 = 336.0;
 
 pub const SEARCH_MATCH_BG: Color32 = Color32::from_rgb(0x4A, 0x3D, 0x22);
 pub const SEARCH_ACTIVE_BG: Color32 = COLOR_CONNECTING;
@@ -206,31 +209,29 @@ pub fn show_search_overlay(
         .order(Order::Foreground)
         .fixed_pos(anchor)
         .show(ui.ctx(), |ui| {
-            Frame::NONE
-                .fill(BAR_BG)
-                .stroke(Stroke::new(1.0, BAR_BORDER))
-                .corner_radius(CornerRadius::same(6))
-                .shadow(Shadow {
-                    offset: [0, 4],
-                    blur: 14,
-                    spread: 0,
-                    color: Color32::from_black_alpha(130),
-                })
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_width(BAR_WIDTH);
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+            popover_frame(6).show(ui, |ui| {
+                ui.set_width(BAR_WIDTH);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
 
-                        let edit_resp = Frame::NONE
-                            .fill(BG_CANVAS)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 3))
-                            .show(ui, |ui| {
+                    let edit_id = Id::new("takt_term_search_input");
+                    let focused = ui.ctx().memory(|m| m.has_focus(edit_id));
+                    let edit_resp = input_frame(BG_CANVAS, focused, 4, Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let (ic_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                paint_search(
+                                    ui.painter(),
+                                    ic_rect.center(),
+                                    if focused { COLOR_CYAN } else { COLOR_IDLE },
+                                );
                                 ui.add(
                                     TextEdit::singleline(&mut state.query)
+                                        .id(edit_id)
                                         .frame(Frame::NONE)
-                                        .desired_width(142.0)
+                                        .desired_width(146.0)
                                         .hint_text(
                                             RichText::new("搜索终端内容...")
                                                 .color(COLOR_IDLE)
@@ -240,121 +241,176 @@ pub fn show_search_overlay(
                                         .text_color(TEXT_PRIMARY),
                                 )
                             })
-                            .inner;
+                            .inner
+                        })
+                        .inner;
 
-                        if state.focus_next {
-                            state.focus_next = false;
-                            edit_resp.request_focus();
-                        }
-                        if edit_resp.changed() {
-                            recompute_matches(session, state, true);
-                        }
+                    if state.focus_next {
+                        state.focus_next = false;
+                        edit_resp.request_focus();
+                    }
+                    if edit_resp.changed() {
+                        recompute_matches(session, state, true);
+                    }
 
-                        if edit_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                            state.close();
-                            return_focus = true;
-                            return;
-                        }
-                        if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            let shift = ui.input(|i| i.modifiers.shift);
-                            step_match(session, state, !shift);
-                            edit_resp.request_focus();
-                        }
+                    if edit_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                        state.close();
+                        return_focus = true;
+                        return;
+                    }
+                    if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        step_match(session, state, !shift);
+                        edit_resp.request_focus();
+                    }
 
-                        let count_text = if state.query.is_empty() {
-                            String::new()
-                        } else if state.matches.is_empty() {
-                            "0/0".to_string()
-                        } else {
-                            format!("{}/{}", state.current_idx + 1, state.matches.len())
-                        };
-                        let count_color = if !state.query.is_empty() && state.matches.is_empty() {
-                            COLOR_ERROR
-                        } else {
-                            TEXT_MUTED
-                        };
-                        ui.add_sized(
-                            Vec2::new(42.0, 20.0),
-                            egui::Label::new(
-                                RichText::new(count_text)
-                                    .color(count_color)
-                                    .monospace()
-                                    .size(11.0),
-                            ),
-                        );
+                    let count_text = if state.query.is_empty() {
+                        String::new()
+                    } else if state.matches.is_empty() {
+                        "0/0".to_string()
+                    } else {
+                        format!("{}/{}", state.current_idx + 1, state.matches.len())
+                    };
+                    let count_color = if !state.query.is_empty() && state.matches.is_empty() {
+                        COLOR_ERROR
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.add_sized(
+                        Vec2::new(42.0, 20.0),
+                        egui::Label::new(
+                            RichText::new(count_text)
+                                .color(count_color)
+                                .monospace()
+                                .size(11.0),
+                        ),
+                    );
 
-                        let (aa_fg, aa_bg) = if state.case_sensitive {
-                            (TEXT_PRIMARY, BG_HOVER)
-                        } else {
-                            (TEXT_MUTED, Color32::TRANSPARENT)
-                        };
-                        if bar_btn(ui, "Aa", aa_fg, aa_bg, [24.0, 20.0])
-                            .on_hover_text("区分大小写")
-                            .clicked()
-                        {
-                            state.case_sensitive = !state.case_sensitive;
-                            recompute_matches(session, state, true);
-                        }
-                        if icon_btn(
-                            ui,
-                            Vec2::splat(20.0),
-                            false,
-                            TEXT_MUTED,
-                            TEXT_PRIMARY,
-                            paint_chevron_up,
+                    let (aa_fg, aa_bg, aa_stroke) = if state.case_sensitive {
+                        (
+                            COLOR_CYAN,
+                            Color32::from_rgba_unmultiplied(0x61, 0xAF, 0xEF, 26),
+                            Stroke::new(1.0, BORDER_FOCUS),
                         )
-                        .on_hover_text("上一个匹配 (Shift+Enter)")
-                        .clicked()
-                        {
-                            step_match(session, state, false);
-                        }
-                        if icon_btn(
-                            ui,
-                            Vec2::splat(20.0),
-                            false,
-                            TEXT_MUTED,
-                            TEXT_PRIMARY,
-                            paint_chevron_down,
+                    } else {
+                        (TEXT_MUTED, Color32::TRANSPARENT, Stroke::NONE)
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new("Aa").color(aa_fg).size(11.5))
+                                .fill(aa_bg)
+                                .stroke(aa_stroke)
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(24.0, 20.0)),
                         )
-                        .on_hover_text("下一个匹配 (Enter)")
+                        .on_hover_text("区分大小写")
+                        .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
-                        {
-                            step_match(session, state, true);
-                        }
-                        if icon_btn(
-                            ui,
-                            Vec2::splat(20.0),
-                            false,
-                            TEXT_MUTED,
-                            COLOR_ERROR,
-                            paint_cross,
-                        )
-                        .on_hover_text("关闭 (Esc)")
-                        .clicked()
-                        {
-                            state.close();
-                            return_focus = true;
-                        }
-                    });
+                    {
+                        state.case_sensitive = !state.case_sensitive;
+                        recompute_matches(session, state, true);
+                    }
+                    if icon_btn(
+                        ui,
+                        Vec2::splat(20.0),
+                        false,
+                        TEXT_MUTED,
+                        TEXT_PRIMARY,
+                        paint_chevron_up,
+                    )
+                    .on_hover_text("上一个匹配 (Shift+Enter)")
+                    .clicked()
+                    {
+                        step_match(session, state, false);
+                    }
+                    if icon_btn(
+                        ui,
+                        Vec2::splat(20.0),
+                        false,
+                        TEXT_MUTED,
+                        TEXT_PRIMARY,
+                        paint_chevron_down,
+                    )
+                    .on_hover_text("下一个匹配 (Enter)")
+                    .clicked()
+                    {
+                        step_match(session, state, true);
+                    }
+                    if icon_btn(
+                        ui,
+                        Vec2::splat(20.0),
+                        false,
+                        TEXT_MUTED,
+                        COLOR_ERROR,
+                        paint_cross,
+                    )
+                    .on_hover_text("关闭 (Esc)")
+                    .clicked()
+                    {
+                        state.close();
+                        return_focus = true;
+                    }
                 });
+            });
         });
 
     return_focus
 }
 
-fn bar_btn(
+pub fn show_scroll_bottom_pill(
     ui: &mut egui::Ui,
-    text: &str,
-    fg: Color32,
-    bg: Color32,
-    min_size: [f32; 2],
-) -> egui::Response {
-    ui.add(
-        Button::new(RichText::new(text).color(fg).size(11.5))
-            .fill(bg)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(3))
-            .min_size(Vec2::from(min_size)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
+    term_rect: Rect,
+    display_offset: i32,
+    session: &SshSessionHandle,
+) -> bool {
+    if display_offset <= 0 {
+        return false;
+    }
+    let label = format!("回到底部 · {display_offset} 行");
+    let pill_w = 114.0;
+    let pill_h = 26.0;
+    let pos = Pos2::new(
+        (term_rect.max.x - pill_w - 16.0).max(term_rect.min.x + 8.0),
+        (term_rect.max.y - pill_h - 12.0).max(term_rect.min.y + 8.0),
+    );
+    let mut clicked = false;
+    Area::new(Id::new("takt_scroll_bottom_pill"))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::click());
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let hovered = resp.hovered();
+            let bg = if hovered { BG_HOVER } else { SURFACE_ELEVATED };
+            let border = if hovered {
+                BORDER_FOCUS
+            } else {
+                BORDER_POPOVER
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(13),
+                Stroke::new(1.0, border),
+                StrokeKind::Inside,
+            );
+            paint_arrow_down(
+                ui.painter(),
+                Pos2::new(rect.min.x + 15.0, rect.center().y),
+                COLOR_CYAN,
+            );
+            ui.painter().text(
+                Pos2::new(rect.min.x + 25.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(11.0),
+                if hovered { TEXT_PRIMARY } else { TEXT_MUTED },
+            );
+            if resp.clicked() {
+                let mut term = lock_term(session.term());
+                term.scroll_display(Scroll::Bottom);
+                clicked = true;
+            }
+        });
+    clicked
 }

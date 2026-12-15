@@ -2,21 +2,21 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use eframe::egui::{
-    self, Align, Area, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order,
-    Pos2, RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit, Vec2,
+    self, Align, Area, Color32, Frame, Id, Key, Layout, Margin, Order, Pos2, RichText, TextEdit,
+    Vec2,
 };
 
 use crate::config::{AppConfig, ConnectionConfig, FirmwareLockInfo, TransferConfig};
+use crate::ui::icons::{icon_btn, paint_cross, paint_eye, paint_folder};
 use crate::ui::terminal::BG_CANVAS;
-use crate::ui::top_bar::{
-    BG_HOVER, COLOR_CYAN, COLOR_ERROR, COLOR_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
+use crate::ui::top_bar::{COLOR_CYAN, COLOR_ERROR, COLOR_ONLINE, TEXT_MUTED, TEXT_PRIMARY};
+use crate::ui::widgets::{
+    ghost_btn, hairline_h, input_frame, popover_frame, primary_btn, toggle_switch,
 };
 use crate::zmodem_util::compute_short_sha256;
 
-const POPOVER_BG: Color32 = Color32::from_rgb(0x1C, 0x20, 0x27);
-const POPOVER_BORDER: Color32 = Color32::from_rgb(0x2D, 0x33, 0x3F);
 const SECTION_TEXT: Color32 = Color32::from_rgb(0x6E, 0x76, 0x81);
-const POPOVER_WIDTH: f32 = 340.0;
+const POPOVER_WIDTH: f32 = 344.0;
 
 #[derive(Default)]
 pub struct FirmwareLockWatcher {
@@ -227,108 +227,135 @@ pub fn show_settings_popover(
 ) -> Option<AppConfig> {
     draft.poll_picker();
 
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if draft.picker_rx.is_none()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+    {
         *open = false;
         return None;
     }
+    let save_shortcut = draft.picker_rx.is_none()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Enter));
 
     let mut saved = None;
-    let max_x = (ctx.content_rect().max.x - POPOVER_WIDTH - 24.0).max(10.0);
+    let max_x = (ctx.content_rect().max.x - POPOVER_WIDTH - 28.0).max(10.0);
     let pos = Pos2::new(anchor.x.clamp(10.0, max_x), anchor.y);
 
     let area_resp = Area::new(Id::new("takt_config_popup"))
         .order(Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
-            Frame::NONE
-                .fill(POPOVER_BG)
-                .stroke(Stroke::new(1.0, POPOVER_BORDER))
-                .corner_radius(CornerRadius::same(6))
-                .shadow(Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: Color32::from_black_alpha(140),
-                })
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(POPOVER_WIDTH);
-                    ui.spacing_mut().item_spacing.y = 8.0;
+            popover_frame(14).show(ui, |ui| {
+                ui.set_width(POPOVER_WIDTH);
+                ui.spacing_mut().item_spacing.y = 8.0;
 
-                    section_header(ui, "连接配置");
-                    text_row(ui, "网段前缀", &mut draft.ip_prefix, "192.168.10.");
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        compact_field(ui, "默认端口", &mut draft.port_text, 64.0);
-                        compact_field(ui, "重连(秒)", &mut draft.interval_text, 54.0);
-                    });
-                    text_row(ui, "用户名", &mut draft.username, "root");
-                    password_row(ui, &mut draft.password, &mut draft.show_password);
-                    if path_row(
-                        ui,
-                        "SSH 私钥",
-                        &mut draft.identity_file,
-                        "可选私钥路径 (id_ed25519)",
-                    ) {
-                        draft.spawn_file_picker(PickerTarget::IdentityFile, ctx.clone());
-                    }
-                    if path_row(
-                        ui,
-                        "登录脚本",
-                        &mut draft.login_script,
-                        "scripts/login_sudo.lua",
-                    ) {
-                        draft.spawn_file_picker(PickerTarget::LoginScript, ctx.clone());
-                    }
-                    toggle_checkbox(
-                        ui,
-                        &mut draft.auto_reconnect,
-                        "断线后自动重连",
-                        COLOR_ONLINE,
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("设置")
+                            .color(TEXT_PRIMARY)
+                            .size(13.0)
+                            .strong(),
                     );
-
-                    ui.add_space(4.0);
-                    section_header(ui, "ZMODEM 传输");
-                    if path_row(
-                        ui,
-                        "下载目录",
-                        &mut draft.sz_download_dir,
-                        "workspace/downloads",
-                    ) {
-                        draft.spawn_dir_picker(ctx.clone());
-                    }
-                    if path_row(ui, "批次固件", &mut draft.batch_firmware, "选择固件文件...")
-                    {
-                        draft.spawn_file_picker(PickerTarget::BatchFirmware, ctx.clone());
-                    }
-                    toggle_checkbox(
-                        ui,
-                        &mut draft.batch_lock_enabled,
-                        "批次锁包（rz 静默直传）",
-                        COLOR_CYAN,
-                    );
-
-                    if let Some(err) = &draft.error {
-                        ui.label(RichText::new(err).color(COLOR_ERROR).size(11.5));
-                    }
-
-                    ui.add_space(4.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let save_btn = Button::new(
-                            RichText::new("保存")
-                                .color(TEXT_PRIMARY)
-                                .size(12.0)
-                                .strong(),
+                        if icon_btn(
+                            ui,
+                            Vec2::splat(20.0),
+                            false,
+                            TEXT_MUTED,
+                            TEXT_PRIMARY,
+                            paint_cross,
                         )
-                        .fill(BG_HOVER)
-                        .stroke(Stroke::new(1.0, POPOVER_BORDER))
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(Vec2::new(64.0, 26.0));
-                        if ui
-                            .add(save_btn)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
+                        .on_hover_text("关闭 (Esc)")
+                        .clicked()
+                        {
+                            *open = false;
+                        }
+                    });
+                });
+
+                hairline_h(ui);
+
+                section_header(ui, "连接配置");
+                text_row(
+                    ui,
+                    "网段前缀",
+                    "ip_prefix",
+                    &mut draft.ip_prefix,
+                    "192.168.10.",
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    compact_field(ui, "默认端口", "port", &mut draft.port_text, 64.0);
+                    compact_field(ui, "重连(秒)", "interval", &mut draft.interval_text, 56.0);
+                });
+                text_row(ui, "用户名", "username", &mut draft.username, "root");
+                password_row(ui, &mut draft.password, &mut draft.show_password);
+                if path_row(
+                    ui,
+                    "SSH 私钥",
+                    "identity_file",
+                    &mut draft.identity_file,
+                    "可选私钥路径 (id_ed25519)",
+                ) {
+                    draft.spawn_file_picker(PickerTarget::IdentityFile, ctx.clone());
+                }
+                if path_row(
+                    ui,
+                    "登录脚本",
+                    "login_script",
+                    &mut draft.login_script,
+                    "scripts/login_sudo.lua",
+                ) {
+                    draft.spawn_file_picker(PickerTarget::LoginScript, ctx.clone());
+                }
+                toggle_switch(
+                    ui,
+                    &mut draft.auto_reconnect,
+                    "断线后自动重连",
+                    COLOR_ONLINE,
+                );
+
+                hairline_h(ui);
+                section_header(ui, "ZMODEM 传输");
+                if path_row(
+                    ui,
+                    "下载目录",
+                    "sz_dir",
+                    &mut draft.sz_download_dir,
+                    "workspace/downloads",
+                ) {
+                    draft.spawn_dir_picker(ctx.clone());
+                }
+                if path_row(
+                    ui,
+                    "批次固件",
+                    "batch_fw",
+                    &mut draft.batch_firmware,
+                    "选择固件文件...",
+                ) {
+                    draft.spawn_file_picker(PickerTarget::BatchFirmware, ctx.clone());
+                }
+                toggle_switch(
+                    ui,
+                    &mut draft.batch_lock_enabled,
+                    "批次锁包（rz 静默直传）",
+                    COLOR_CYAN,
+                );
+
+                if let Some(err) = &draft.error {
+                    ui.label(RichText::new(err).color(COLOR_ERROR).size(11.5));
+                }
+
+                hairline_h(ui);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Ctrl+Enter 保存")
+                            .color(SECTION_TEXT)
+                            .size(10.5),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if save_shortcut || primary_btn(ui, "保存配置", [74.0, 26.0]).clicked()
                         {
                             match draft.build() {
                                 Ok(cfg) => {
@@ -339,21 +366,12 @@ pub fn show_settings_popover(
                                 Err(err) => draft.error = Some(err),
                             }
                         }
-
-                        let cancel_btn =
-                            Button::new(RichText::new("取消").color(TEXT_MUTED).size(12.0))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .min_size(Vec2::new(56.0, 26.0));
-                        if ui
-                            .add(cancel_btn)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                        if ghost_btn(ui, "取消", TEXT_MUTED, [52.0, 26.0]).clicked() {
                             *open = false;
                         }
                     });
                 });
+            });
         });
 
     if saved.is_none()
@@ -361,7 +379,7 @@ pub fn show_settings_popover(
         && ctx.input(|i| i.pointer.any_pressed())
         && let Some(p) = ctx.input(|i| i.pointer.interact_pos())
         && !area_resp.response.rect.contains(p)
-        && p.y > 34.0
+        && p.y > 38.0
     {
         *open = false;
     }
@@ -373,40 +391,45 @@ fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).color(SECTION_TEXT).size(10.5).strong());
 }
 
-fn input_box(ui: &mut egui::Ui, width: f32, value: &mut String, hint: &str, password: bool) {
-    Frame::NONE
-        .fill(BG_CANVAS)
-        .stroke(Stroke::new(1.0, POPOVER_BORDER))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            let edit = TextEdit::singleline(value)
-                .password(password)
-                .frame(Frame::NONE)
-                .desired_width(width)
-                .hint_text(RichText::new(hint).color(SECTION_TEXT).size(12.0))
-                .font(egui::FontId::monospace(12.0))
-                .text_color(TEXT_PRIMARY);
-            ui.add(edit);
-        });
+fn input_box(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    width: f32,
+    value: &mut String,
+    hint: &str,
+    password: bool,
+) {
+    let id = Id::new(("takt_cfg_input", id_salt));
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    input_frame(BG_CANVAS, focused, 4, Margin::symmetric(8, 4)).show(ui, |ui| {
+        let edit = TextEdit::singleline(value)
+            .id(id)
+            .password(password)
+            .frame(Frame::NONE)
+            .desired_width(width)
+            .hint_text(RichText::new(hint).color(SECTION_TEXT).size(12.0))
+            .font(egui::FontId::monospace(12.0))
+            .text_color(TEXT_PRIMARY);
+        ui.add(edit);
+    });
 }
 
-fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+fn text_row(ui: &mut egui::Ui, label: &str, id_salt: &str, value: &mut String, hint: &str) {
     ui.horizontal(|ui| {
         ui.add_sized(
             Vec2::new(72.0, 24.0),
             egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
         );
-        input_box(ui, 238.0, value, hint, false);
+        input_box(ui, id_salt, 242.0, value, hint, false);
     });
 }
 
-fn compact_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
+fn compact_field(ui: &mut egui::Ui, label: &str, id_salt: &str, value: &mut String, width: f32) {
     ui.add_sized(
         Vec2::new(72.0, 24.0),
         egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
     );
-    input_box(ui, width, value, "", false);
+    input_box(ui, id_salt, width, value, "", false);
 }
 
 fn password_row(ui: &mut egui::Ui, value: &mut String, show: &mut bool) {
@@ -415,85 +438,49 @@ fn password_row(ui: &mut egui::Ui, value: &mut String, show: &mut bool) {
             Vec2::new(72.0, 24.0),
             egui::Label::new(RichText::new("密码").color(TEXT_MUTED).size(12.0)),
         );
-        input_box(ui, 186.0, value, "SSH 密码", !*show);
-        let toggle_lbl = if *show { "隐藏" } else { "显示" };
-        let btn = Button::new(RichText::new(toggle_lbl).color(TEXT_MUTED).size(11.5))
-            .fill(BG_HOVER)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(42.0, 24.0));
-        if ui
-            .add(btn)
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked()
+        input_box(ui, "password", 206.0, value, "SSH 密码", !*show);
+        let tip = if *show {
+            "隐藏密码"
+        } else {
+            "显示密码"
+        };
+        if icon_btn(
+            ui,
+            Vec2::new(28.0, 24.0),
+            *show,
+            TEXT_MUTED,
+            COLOR_CYAN,
+            |p, c, col| paint_eye(p, c, col, *show),
+        )
+        .on_hover_text(tip)
+        .clicked()
         {
             *show = !*show;
         }
     });
 }
 
-fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> bool {
+fn path_row(ui: &mut egui::Ui, label: &str, id_salt: &str, value: &mut String, hint: &str) -> bool {
     let mut browse = false;
     ui.horizontal(|ui| {
         ui.add_sized(
             Vec2::new(72.0, 24.0),
             egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
         );
-        input_box(ui, 198.0, value, hint, false);
-        let btn = Button::new(RichText::new("…").color(TEXT_PRIMARY).size(12.0))
-            .fill(BG_HOVER)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(30.0, 24.0));
-        if ui
-            .add(btn)
-            .on_hover_text("浏览...")
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked()
+        input_box(ui, id_salt, 206.0, value, hint, false);
+        if icon_btn(
+            ui,
+            Vec2::new(28.0, 24.0),
+            false,
+            TEXT_MUTED,
+            COLOR_CYAN,
+            paint_folder,
+        )
+        .on_hover_text("浏览...")
+        .clicked()
         {
             browse = true;
         }
     });
     browse
-}
-
-pub fn toggle_checkbox(ui: &mut egui::Ui, value: &mut bool, label: &str, accent: Color32) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let (box_rect, resp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
-        let label_resp = ui.add(
-            egui::Label::new(
-                RichText::new(label)
-                    .color(if *value { TEXT_PRIMARY } else { TEXT_MUTED })
-                    .size(12.0),
-            )
-            .sense(Sense::click()),
-        );
-        if resp.hovered() || label_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if resp.clicked() || label_resp.clicked() {
-            *value = !*value;
-        }
-
-        if *value {
-            ui.painter()
-                .rect_filled(box_rect, CornerRadius::same(3), accent);
-            let p1 = Pos2::new(box_rect.min.x + 3.2, box_rect.center().y + 0.3);
-            let p2 = Pos2::new(box_rect.min.x + 6.2, box_rect.max.y - 3.6);
-            let p3 = Pos2::new(box_rect.max.x - 3.0, box_rect.min.y + 3.8);
-            let check = Stroke::new(1.8, BG_CANVAS);
-            ui.painter().line_segment([p1, p2], check);
-            ui.painter().line_segment([p2, p3], check);
-        } else {
-            ui.painter()
-                .rect_filled(box_rect, CornerRadius::same(3), BG_CANVAS);
-            ui.painter().rect_stroke(
-                box_rect,
-                CornerRadius::same(3),
-                Stroke::new(1.0, POPOVER_BORDER),
-                StrokeKind::Inside,
-            );
-        }
-    });
 }

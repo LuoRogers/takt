@@ -1,6 +1,6 @@
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Pos2, Rect,
-    RichText, Stroke, Vec2,
+    RichText, Stroke, StrokeKind, Vec2,
 };
 
 use crate::config::FirmwareLockInfo;
@@ -11,10 +11,11 @@ use crate::ui::top_bar::{
     BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
     TEXT_MUTED, TEXT_PRIMARY,
 };
+use crate::ui::widgets::{BORDER_SUBTLE, DANGER_BG, badge_pill, hairline_v, pulse_alpha};
 use crate::zmodem_bridge::{TransferDirection, TransferProgress};
 
-const STATUS_BAR_HEIGHT: f32 = 24.0;
-const ZEN_BAR_HEIGHT: f32 = 20.0;
+const STATUS_BAR_HEIGHT: f32 = 26.0;
+const ZEN_BAR_HEIGHT: f32 = 22.0;
 const ZEN_HINT_COLOR: Color32 = Color32::from_rgb(0x4B, 0x52, 0x63);
 
 pub enum StatusBarAction {
@@ -26,6 +27,7 @@ pub enum StatusBarAction {
     ConfirmNo,
     ToggleLogging,
     ResetZoom,
+    ExitZen,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -53,9 +55,9 @@ pub fn show_status_bar(
     };
     let frame = Frame::NONE
         .fill(BG_BAR)
-        .inner_margin(Margin::symmetric(10, 2));
+        .inner_margin(Margin::symmetric(10, 3));
 
-    egui::Panel::bottom("takt_status_bar")
+    let bar_resp = egui::Panel::bottom("takt_status_bar")
         .exact_size(height)
         .frame(frame)
         .show_separator_line(false)
@@ -79,8 +81,24 @@ pub fn show_status_bar(
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        let (dot_color, status_text, text_color) =
+                        let (base_dot, status_text, text_color) =
                             format_status_left(snapshot, has_target, zen_mode, local_error);
+                        let pulsing = local_error.is_none()
+                            && matches!(
+                                snapshot.state,
+                                SessionState::Connecting | SessionState::Reconnecting { .. }
+                            );
+                        let dot_color = if pulsing {
+                            let a = (pulse_alpha(ui.ctx(), 1.2) * 255.0) as u8;
+                            Color32::from_rgba_unmultiplied(
+                                base_dot.r(),
+                                base_dot.g(),
+                                base_dot.b(),
+                                a,
+                            )
+                        } else {
+                            base_dot
+                        };
 
                         let (dot_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
@@ -96,22 +114,12 @@ pub fn show_status_bar(
                         );
 
                         if !zen_mode && broadcast {
-                            Frame::NONE
-                                .fill(BG_HOVER)
-                                .corner_radius(CornerRadius::same(3))
-                                .inner_margin(Margin::symmetric(6, 1))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("群发中")
-                                            .color(COLOR_CONNECTING)
-                                            .size(11.0)
-                                            .strong(),
-                                    );
-                                });
+                            badge_pill(ui, "群发中", COLOR_CONNECTING);
                         }
 
                         if !zen_mode {
                             if let Some(preview) = hover_preview {
+                                hairline_v(ui, 12.0);
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(preview)
@@ -130,19 +138,27 @@ pub fn show_status_bar(
                 |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let font_size = if zen_mode { 11.5 } else { 12.0 };
 
                         if let Some(msg) = toast {
-                            ui.label(RichText::new(msg).color(COLOR_CYAN).size(font_size));
+                            badge_pill(ui, msg, COLOR_CYAN);
                         }
 
                         if zen_mode {
-                            ui.label(
-                                RichText::new("F11")
+                            let exit_btn = Button::new(
+                                RichText::new("退出极简 (F11)")
                                     .color(ZEN_HINT_COLOR)
                                     .monospace()
                                     .size(11.0),
-                            );
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE);
+                            if ui
+                                .add(exit_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                action = StatusBarAction::ExitZen;
+                            }
                             return;
                         }
 
@@ -172,6 +188,11 @@ pub fn show_status_bar(
                             }
                         }
 
+                        hairline_v(ui, 12.0);
+
+                        if is_logging {
+                            badge_pill(ui, "REC", COLOR_ERROR);
+                        }
                         let log_tip = if is_logging {
                             "录制中（点击停止日志录制）"
                         } else {
@@ -179,10 +200,10 @@ pub fn show_status_bar(
                         };
                         if icon_btn(
                             ui,
-                            Vec2::new(20.0, 18.0),
+                            Vec2::new(20.0, 19.0),
                             is_logging,
                             TEXT_MUTED,
-                            COLOR_ONLINE,
+                            COLOR_ERROR,
                             |p, c, col| paint_record(p, c, col, is_logging),
                         )
                         .on_hover_text(log_tip)
@@ -208,7 +229,7 @@ pub fn show_status_bar(
                         if show_reconnect
                             && icon_btn(
                                 ui,
-                                Vec2::new(20.0, 18.0),
+                                Vec2::new(20.0, 19.0),
                                 false,
                                 TEXT_PRIMARY,
                                 COLOR_CYAN,
@@ -222,7 +243,7 @@ pub fn show_status_bar(
                         if show_disconnect
                             && icon_btn(
                                 ui,
-                                Vec2::new(20.0, 18.0),
+                                Vec2::new(20.0, 19.0),
                                 false,
                                 TEXT_MUTED,
                                 COLOR_ERROR,
@@ -238,48 +259,71 @@ pub fn show_status_bar(
             );
         });
 
+    let top_y = bar_resp.response.rect.min.y;
+    ui.painter().line_segment(
+        [
+            Pos2::new(bar_resp.response.rect.min.x, top_y),
+            Pos2::new(bar_resp.response.rect.max.x, top_y),
+        ],
+        Stroke::new(1.0, BORDER_SUBTLE),
+    );
+
     action
 }
 
 fn show_confirm_bar(ui: &mut egui::Ui, message: &str) -> StatusBarAction {
     let mut action = StatusBarAction::None;
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(2.0, 12.0), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(bar_rect, CornerRadius::same(1), COLOR_CONNECTING);
-        ui.label(RichText::new(message).color(TEXT_PRIMARY).size(12.0));
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let cancel_btn = Button::new(RichText::new("取消").color(COLOR_ERROR).size(11.5))
-                .fill(BG_HOVER)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(3));
-            if ui
-                .add(cancel_btn)
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
-                action = StatusBarAction::ConfirmNo;
-            }
-            let ok_btn = Button::new(
-                RichText::new("确认")
-                    .color(COLOR_ONLINE)
-                    .size(11.5)
-                    .strong(),
-            )
-            .fill(BG_HOVER)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(3));
-            if ui
-                .add(ok_btn)
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
-                action = StatusBarAction::ConfirmYes;
-            }
-        });
-    });
+    egui::Sides::new().shrink_left().spacing(12.0).show(
+        ui,
+        |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(2.5, 13.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(bar_rect, CornerRadius::same(1), COLOR_CONNECTING);
+                ui.add(
+                    egui::Label::new(RichText::new(message).color(TEXT_PRIMARY).size(12.0))
+                        .truncate(),
+                );
+            });
+        },
+        |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let ok_btn = Button::new(
+                    RichText::new("确认")
+                        .color(COLOR_ONLINE)
+                        .size(11.5)
+                        .strong(),
+                )
+                .fill(Color32::from_rgba_unmultiplied(0x4E, 0xC9, 0x94, 28))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(0x4E, 0xC9, 0x94, 90),
+                ))
+                .corner_radius(CornerRadius::same(4));
+                if ui
+                    .add(ok_btn)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    action = StatusBarAction::ConfirmYes;
+                }
+                let cancel_btn = Button::new(RichText::new("取消").color(COLOR_ERROR).size(11.5))
+                    .fill(BG_HOVER)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(4));
+                if ui
+                    .add(cancel_btn)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    action = StatusBarAction::ConfirmNo;
+                }
+            });
+        },
+    );
     action
 }
 
@@ -292,36 +336,41 @@ fn show_lua_bar(
         paint_top_progress_line(ui, progress);
     }
     let mut action = StatusBarAction::None;
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(
-            RichText::new(format!("Lua · {}", lua.script_name))
-                .color(COLOR_CYAN)
-                .monospace()
-                .size(12.0),
-        );
-        if let Some(progress) = xfer {
-            ui.label(
-                RichText::new(format_xfer_summary(progress))
-                    .color(TEXT_MUTED)
-                    .monospace()
-                    .size(11.5),
-            );
-        } else {
-            ui.label(RichText::new(&lua.status).color(TEXT_MUTED).size(11.5));
-        }
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if stop_button(ui).clicked() {
-                action = StatusBarAction::StopActive;
-            }
-        });
-    });
+    egui::Sides::new().shrink_left().spacing(12.0).show(
+        ui,
+        |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                badge_pill(ui, &format!("Lua · {}", lua.script_name), COLOR_CYAN);
+                let detail = if let Some(progress) = xfer {
+                    format_xfer_summary(progress)
+                } else {
+                    lua.status.clone()
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(detail)
+                            .color(TEXT_MUTED)
+                            .monospace()
+                            .size(11.5),
+                    )
+                    .truncate(),
+                );
+            });
+        },
+        |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if stop_button(ui).clicked() {
+                    action = StatusBarAction::StopActive;
+                }
+            });
+        },
+    );
     action
 }
 
 fn show_locked_badge(ui: &mut egui::Ui, lock: &FirmwareLockInfo) {
-    ui.add_space(6.0);
+    hairline_v(ui, 12.0);
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(2.0, 12.0), egui::Sense::hover());
     ui.painter()
         .rect_filled(bar_rect, CornerRadius::same(1), COLOR_CYAN);
@@ -344,27 +393,36 @@ fn show_transfer_bar(ui: &mut egui::Ui, xfer: &TransferProgress) -> StatusBarAct
         TransferDirection::Receive => "↓",
     };
 
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(
-            RichText::new(format!("{arrow} {}", xfer.filename))
-                .color(COLOR_CYAN)
-                .monospace()
-                .size(12.0),
-        );
-        ui.label(
-            RichText::new(format_xfer_summary(xfer))
-                .color(TEXT_MUTED)
-                .monospace()
-                .size(11.5),
-        );
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if stop_button(ui).clicked() {
-                action = StatusBarAction::StopActive;
-            }
-        });
-    });
+    egui::Sides::new().shrink_left().spacing(12.0).show(
+        ui,
+        |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(format!("{arrow} {}", xfer.filename))
+                        .color(COLOR_CYAN)
+                        .monospace()
+                        .size(12.0),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format_xfer_summary(xfer))
+                            .color(TEXT_MUTED)
+                            .monospace()
+                            .size(11.5),
+                    )
+                    .truncate(),
+                );
+            });
+        },
+        |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if stop_button(ui).clicked() {
+                    action = StatusBarAction::StopActive;
+                }
+            });
+        },
+    );
 
     action
 }
@@ -376,13 +434,16 @@ fn paint_top_progress_line(ui: &egui::Ui, xfer: &TransferProgress) {
     } else {
         0.0
     };
-    let track_y = bar_rect.min.y - 2.0;
-    let progress_rect = Rect::from_min_max(
+    let track_y = bar_rect.min.y - 3.0;
+    let full_w = bar_rect.width() + 20.0;
+    let track_rect = Rect::from_min_max(
         Pos2::new(bar_rect.min.x - 10.0, track_y),
-        Pos2::new(
-            (bar_rect.min.x - 10.0) + (bar_rect.width() + 20.0) * ratio,
-            track_y + 2.0,
-        ),
+        Pos2::new(bar_rect.min.x - 10.0 + full_w, track_y + 2.0),
+    );
+    ui.painter().rect_filled(track_rect, 0.0, BORDER_SUBTLE);
+    let progress_rect = Rect::from_min_max(
+        track_rect.min,
+        Pos2::new(track_rect.min.x + full_w * ratio, track_y + 2.0),
     );
     ui.painter().rect_filled(progress_rect, 0.0, COLOR_CYAN);
 }
@@ -402,23 +463,29 @@ fn format_xfer_summary(xfer: &TransferProgress) -> String {
 }
 
 fn stop_button(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(48.0, 18.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(50.0, 19.0), egui::Sense::click());
     let resp = resp
         .on_hover_text("立即中止当前脚本或传输")
         .on_hover_cursor(CursorIcon::PointingHand);
     let bg = if resp.hovered() {
-        Color32::from_rgb(0x3B, 0x1E, 0x22)
+        Color32::from_rgb(0x4D, 0x24, 0x2A)
     } else {
-        BG_HOVER
+        DANGER_BG
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xE0, 0x6C, 0x75, 90)),
+        StrokeKind::Inside,
+    );
     paint_stop_square(
         ui.painter(),
-        Pos2::new(rect.min.x + 10.0, rect.center().y),
+        Pos2::new(rect.min.x + 11.0, rect.center().y),
         COLOR_ERROR,
     );
     ui.painter().text(
-        Pos2::new(rect.min.x + 18.0, rect.center().y),
+        Pos2::new(rect.min.x + 19.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         "急停",
         egui::FontId::proportional(11.0),

@@ -41,12 +41,14 @@ $:
           script: cargo clippy --all-targets -- -D warnings
         - name: 单元测试 (cargo test)
           script: cargo test
-        - name: 构建 Windows Release (takt.exe)
+        - name: 构建 Windows Release
           script: |
-            cargo build --release --target x86_64-pc-windows-gnu
+            VER="${CNB_BRANCH#v}"
+            EXE_NAME="takt-${CNB_BRANCH}-windows-x86_64.exe"
+            TAKT_VERSION="${VER}" cargo build --release --target x86_64-pc-windows-gnu
             mkdir -p dist
-            cp target/x86_64-pc-windows-gnu/release/takt.exe dist/takt.exe
-            (cd dist && sha256sum takt.exe > takt.exe.sha256)
+            cp target/x86_64-pc-windows-gnu/release/takt.exe "dist/${EXE_NAME}"
+            (cd dist && sha256sum "${EXE_NAME}" > "${EXE_NAME}.sha256")
             PREV_TAG=$(git describe --tags --abbrev=0 "${CNB_BRANCH}^" 2>/dev/null || true)
             {
               echo "## Takt ${CNB_BRANCH}"
@@ -62,7 +64,7 @@ $:
               echo ""
               echo "### 校验和 (SHA-256)"
               echo '```'
-              cat dist/takt.exe.sha256
+              cat "dist/${EXE_NAME}.sha256"
               echo '```'
             } > dist/CHANGELOG.md
             ls -lh dist/
@@ -76,5 +78,5 @@ $:
           image: cnbcool/attachments:latest
           settings:
             attachments:
-              - dist/takt.exe
-              - dist/takt.exe.sha256
+              - dist/takt-${CNB_BRANCH}-windows-x86_64.exe
+              - dist/takt-${CNB_BRANCH}-windows-x86_64.exe.sha256

@@ -1,9 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{
-    self, Button, Color32, CornerRadius, CursorIcon, Frame, Key, RichText, Stroke, Vec2,
-};
+use eframe::egui::{self, Frame, Key, ViewportCommand};
 
 use crate::commands::{
     COMMANDS_FILE_NAME, CommandItem, move_command_edge, move_command_step, rename_group,
@@ -21,6 +19,8 @@ use crate::ui::status_bar::{StatusBarAction, show_status_bar};
 use crate::ui::terminal::BG_CANVAS;
 pub use crate::ui::top_bar::{BG_BAR, BG_HOVER};
 use crate::ui::top_bar::{ConfigDraft, TabVisual, TopBarAction, show_top_bar};
+use crate::ui::welcome::{WelcomeAction, show_welcome_view};
+use crate::ui::window_frame::{handle_window_resize, paint_window_border};
 
 const TOAST_DURATION: Duration = Duration::from_millis(1500);
 
@@ -325,12 +325,16 @@ impl TaktApp {
 
         if toggle_zen {
             self.zen_mode = !self.zen_mode;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.zen_mode));
             self.history_open = false;
             self.config_open = false;
             self.focus_terminal_next = true;
         }
         if focus_cmd_search {
-            self.zen_mode = false;
+            if self.zen_mode {
+                self.zen_mode = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
             self.cmd_panel.open = true;
             self.cmd_panel.focus_search_next = true;
         }
@@ -338,7 +342,10 @@ impl TaktApp {
             self.tabs[self.active_tab].terminal.open_search();
         }
         if focus_addr {
-            self.zen_mode = false;
+            if self.zen_mode {
+                self.zen_mode = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
             self.focus_target_input_next = true;
         }
         if new_tab {
@@ -366,6 +373,8 @@ impl TaktApp {
 impl eframe::App for TaktApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let overlay_open = self.config_open || self.history_open;
+        handle_window_resize(&ctx, overlay_open);
         if let Some(err) = self.firmware_lock.poll() {
             self.local_error = Some(err);
         }
@@ -402,11 +411,15 @@ impl eframe::App for TaktApp {
                 .tabs
                 .iter()
                 .enumerate()
-                .map(|(idx, tab)| TabVisual {
-                    label: tab.label(&self.config.connection.ip_prefix),
-                    state: tab.session.snapshot().state,
-                    has_target: tab.host.is_some(),
-                    active: idx == self.active_tab,
+                .map(|(idx, tab)| {
+                    let snap = tab.session.snapshot();
+                    TabVisual {
+                        label: tab.label(&self.config.connection.ip_prefix),
+                        tooltip: snap.target,
+                        state: snap.state,
+                        has_target: tab.host.is_some(),
+                        active: idx == self.active_tab,
+                    }
                 })
                 .collect();
 
@@ -563,6 +576,11 @@ impl eframe::App for TaktApp {
                 self.tabs[self.active_tab].terminal.reset_zoom();
                 self.focus_terminal_next = true;
             }
+            StatusBarAction::ExitZen => {
+                self.zen_mode = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                self.focus_terminal_next = true;
+            }
         }
 
         let running_lua_path = self.tabs[self.active_tab]
@@ -650,12 +668,12 @@ impl eframe::App for TaktApp {
             ctx.request_repaint();
         }
 
-        let mut quick_connect_target: Option<String> = None;
+        let mut welcome_action = WelcomeAction::None;
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG_CANVAS))
             .show(ui, |ui| {
                 if self.tabs[self.active_tab].is_idle() {
-                    quick_connect_target = show_idle_quick_connect(ui, &self.history);
+                    welcome_action = show_welcome_view(ui, &self.config, &self.history);
                     return;
                 }
                 let focus_now = self.focus_terminal_next;
@@ -669,57 +687,16 @@ impl eframe::App for TaktApp {
                     self.local_error = Some(err);
                 }
             });
-        if let Some(target) = quick_connect_target {
-            self.connect_target(&ctx, &target);
+        match welcome_action {
+            WelcomeAction::None => {}
+            WelcomeAction::Connect(target) => self.connect_target(&ctx, &target),
+            WelcomeAction::OpenSettings => {
+                self.config_draft = ConfigDraft::from_config(&self.config);
+                self.config_open = true;
+                self.history_open = false;
+            }
         }
+
+        paint_window_border(&ctx);
     }
-}
-
-fn show_idle_quick_connect(ui: &mut egui::Ui, history: &[String]) -> Option<String> {
-    let mut picked = None;
-    let muted = Color32::from_rgb(0x6E, 0x76, 0x81);
-    let primary = Color32::from_rgb(0xC9, 0xD1, 0xD9);
-    let border = Color32::from_rgb(0x28, 0x2E, 0x38);
-
-    let top_pad = ((ui.available_height() - 120.0) * 0.42).max(24.0);
-    ui.vertical_centered(|ui| {
-        ui.add_space(top_pad);
-        ui.allocate_ui(Vec2::new(480.0, 180.0), |ui| {
-            ui.vertical_centered(|ui| {
-                ui.spacing_mut().item_spacing.y = 12.0;
-                ui.label(RichText::new("Takt").color(primary).size(20.0).strong());
-
-                if !history.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for entry in history.iter().take(6) {
-                            let btn = Button::new(
-                                RichText::new(entry).color(primary).monospace().size(12.0),
-                            )
-                            .fill(BG_BAR)
-                            .stroke(Stroke::new(1.0, border))
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(0.0, 26.0));
-                            if ui
-                                .add(btn)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                picked = Some(entry.clone());
-                            }
-                        }
-                    });
-                }
-
-                ui.label(
-                    RichText::new(
-                        "Ctrl+Shift+L 地址栏  ·  Ctrl+Shift+F 搜索  ·  Ctrl+K 命令  ·  Ctrl+T 新标签  ·  F11 极简模式",
-                    )
-                    .color(muted)
-                    .size(11.5),
-                );
-            });
-        });
-    });
-    picked
 }
