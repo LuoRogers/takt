@@ -1,9 +1,26 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+static CSV_LOCK: Mutex<()> = Mutex::new(());
+
+struct TransferCancelGuard {
+    bridge: SessionBridge,
+    armed: bool,
+}
+
+impl Drop for TransferCancelGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(err) = self.bridge.cancel_transfer()
+        {
+            eprintln!("cancel_transfer on Lua future drop failed: {err}");
+        }
+    }
+}
 
 use chrono::Local;
 use eframe::egui;
@@ -129,14 +146,16 @@ fn register_xfer_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
                 let (tx, rx) = oneshot::channel();
                 b.send_zmodem_file(PathBuf::from(local_path), tx)
                     .map_err(mlua::Error::runtime)?;
+                let mut guard = TransferCancelGuard {
+                    bridge: b,
+                    armed: true,
+                };
                 tokio::select! {
-                    () = cancel.cancelled() => {
-                        if let Err(err) = b.cancel_transfer() {
-                            eprintln!("cancel_transfer on Lua abort failed: {err}");
-                        }
-                        Err(mlua::Error::runtime("aborted"))
+                    () = cancel.cancelled() => Err(mlua::Error::runtime("aborted")),
+                    res = rx => {
+                        guard.armed = false;
+                        Ok(res.unwrap_or(false))
                     }
-                    res = rx => Ok(res.unwrap_or(false)),
                 }
             }
         })?,
@@ -153,14 +172,16 @@ fn register_xfer_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
                 let (tx, rx) = oneshot::channel();
                 b.expect_zmodem_receive(save_name, tx)
                     .map_err(mlua::Error::runtime)?;
+                let mut guard = TransferCancelGuard {
+                    bridge: b,
+                    armed: true,
+                };
                 tokio::select! {
-                    () = cancel.cancelled() => {
-                        if let Err(err) = b.cancel_transfer() {
-                            eprintln!("cancel_transfer on Lua abort failed: {err}");
-                        }
-                        Err(mlua::Error::runtime("aborted"))
+                    () = cancel.cancelled() => Err(mlua::Error::runtime("aborted")),
+                    res = rx => {
+                        guard.armed = false;
+                        Ok(res.unwrap_or(false))
                     }
-                    res = rx => Ok(res.unwrap_or(false)),
                 }
             }
         })?,
@@ -352,6 +373,7 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
 }
 
 pub fn append_csv_dedup(path: &Path, dedup_key: &str, cols: &[String]) -> Result<bool, String> {
+    let _lock = CSV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -363,10 +385,10 @@ pub fn append_csv_dedup(path: &Path, dedup_key: &str, cols: &[String]) -> Result
     if !key.is_empty() && path.exists() {
         let existing = fs::read_to_string(path)
             .map_err(|err| format!("read {} failed: {err}", path.display()))?;
-        if existing.lines().any(|line| {
-            line.split(',')
-                .any(|cell| cell.trim().trim_matches('"') == key)
-        }) {
+        if existing
+            .lines()
+            .any(|line| parse_csv_cells(line).iter().any(|cell| cell == key))
+        {
             return Ok(false);
         }
     }
@@ -391,6 +413,33 @@ pub fn append_csv_dedup(path: &Path, dedup_key: &str, cols: &[String]) -> Result
     }
     writeln!(file, "{line}").map_err(|err| format!("write {} failed: {err}", path.display()))?;
     Ok(true)
+}
+
+fn parse_csv_cells(line: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' => in_quotes = true,
+            ',' if !in_quotes => {
+                cells.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
 }
 
 #[cfg(test)]

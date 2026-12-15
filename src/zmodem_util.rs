@@ -24,7 +24,7 @@ pub struct TransferProgress {
 }
 
 pub enum TransferOutcome {
-    Completed(String),
+    Completed { msg: String, trailing: Vec<u8> },
     Canceled,
     Failed(String),
     ConnectionClosed,
@@ -251,7 +251,7 @@ pub(crate) async fn dispatch_zmodem(
             .await;
             if let Some(tx) = done_tx
                 && tx
-                    .send(matches!(outcome, TransferOutcome::Completed(_)))
+                    .send(matches!(outcome, TransferOutcome::Completed { .. }))
                     .is_err()
             {
                 eprintln!("sz_save waiter dropped before completion");
@@ -259,8 +259,8 @@ pub(crate) async fn dispatch_zmodem(
             outcome
         }
         ZmodemTrigger::SendRz => {
-            let (forced, done_tx) = match w.forced_send_file.take() {
-                Some((path, tx)) => (Some(path), tx),
+            let (forced, done_tx) = match w.forced_send_files.take() {
+                Some((paths, tx)) => (Some(paths), tx),
                 None => (None, None),
             };
             let cfg = w.transfer_cfg.clone();
@@ -275,7 +275,7 @@ pub(crate) async fn dispatch_zmodem(
             .await;
             if let Some(tx) = done_tx
                 && tx
-                    .send(matches!(outcome, TransferOutcome::Completed(_)))
+                    .send(matches!(outcome, TransferOutcome::Completed { .. }))
                     .is_err()
             {
                 eprintln!("rz_file waiter dropped before completion");

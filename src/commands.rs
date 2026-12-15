@@ -45,8 +45,15 @@ action = { type = "lua", script = "scripts/batch_flash.lua" }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Action {
-    Send { text: String, enter: bool },
-    Lua { script: PathBuf },
+    Send {
+        text: String,
+        enter: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rz_files: Vec<PathBuf>,
+    },
+    Lua {
+        script: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +69,23 @@ pub struct CommandItem {
 impl CommandItem {
     pub fn preview_text(&self) -> String {
         match &self.action {
-            Action::Send { text, .. } => text.clone(),
+            Action::Send { text, rz_files, .. } => {
+                let single = text.replace("\r\n", " ↵ ").replace('\n', " ↵ ");
+                if rz_files.is_empty() {
+                    single
+                } else {
+                    let names: Vec<String> = rz_files
+                        .iter()
+                        .map(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("?")
+                                .to_string()
+                        })
+                        .collect();
+                    format!("{single}  [rz: {}]", names.join(", "))
+                }
+            }
             Action::Lua { script } => format!("lua: {}", script.display()),
         }
     }
@@ -137,7 +160,14 @@ pub fn filter_commands<'a>(
             let name_lc = item.name.to_lowercase();
             let group_lc = item.group.to_lowercase();
             let body_lc = match &item.action {
-                Action::Send { text, .. } => text.to_lowercase(),
+                Action::Send { text, rz_files, .. } => {
+                    let mut s = text.to_lowercase();
+                    for p in rz_files {
+                        s.push(' ');
+                        s.push_str(&p.to_string_lossy().to_lowercase());
+                    }
+                    s
+                }
                 Action::Lua { script } => script.to_string_lossy().to_lowercase(),
             };
             tokens
@@ -181,6 +211,7 @@ mod tests {
                 action: Action::Send {
                     text: "ip -details link show can0".to_string(),
                     enter: true,
+                    rz_files: Vec::new(),
                 },
             },
             CommandItem {
@@ -191,6 +222,7 @@ mod tests {
                 action: Action::Send {
                     text: "tcpdump -i eth0 port ".to_string(),
                     enter: false,
+                    rz_files: Vec::new(),
                 },
             },
             CommandItem {
@@ -210,6 +242,7 @@ mod tests {
                 action: Action::Send {
                     text: "tail -f /var/log/vehicle.log".to_string(),
                     enter: true,
+                    rz_files: Vec::new(),
                 },
             },
         ]
@@ -251,5 +284,34 @@ mod tests {
         let cmds = sample_commands();
         assert_eq!(collect_groups(&cmds), vec!["Diag", "Net", "Flash"]);
         assert_eq!(next_command_id(&cmds), "cmd_005");
+    }
+
+    #[test]
+    fn roundtrips_multiline_send_with_multiple_rz_files() {
+        let item = CommandItem {
+            id: "cmd_010".to_string(),
+            group: "烧录".to_string(),
+            name: "导入参数".to_string(),
+            pinned: false,
+            action: Action::Send {
+                text: "cd /opt/cfg\nrz -y".to_string(),
+                enter: true,
+                rz_files: vec![PathBuf::from("a/calib.json"), PathBuf::from("b/map.yaml")],
+            },
+        };
+        let file = CommandsFile {
+            commands: vec![item.clone()],
+        };
+        let raw = toml::to_string_pretty(&file).expect("serialize");
+        let parsed: CommandsFile = toml::from_str(&raw).expect("deserialize");
+        assert_eq!(parsed.commands, vec![item]);
+        assert!(parsed.commands[0].preview_text().contains("↵"));
+        assert!(
+            parsed.commands[0]
+                .preview_text()
+                .contains("[rz: calib.json, map.yaml]")
+        );
+        let hits = filter_commands(&parsed.commands, None, "calib.json");
+        assert_eq!(hits.len(), 1);
     }
 }

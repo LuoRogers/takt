@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText,
-    Stroke, Vec2,
+    self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Pos2, Rect,
+    RichText, Stroke, Vec2,
 };
 
 use crate::config::FirmwareLockInfo;
@@ -23,6 +23,8 @@ pub enum StatusBarAction {
     StopActive,
     ConfirmYes,
     ConfirmNo,
+    ToggleLogging,
+    ResetZoom,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -30,6 +32,9 @@ pub fn show_status_bar(
     ui: &mut egui::Ui,
     snapshot: &SessionSnapshot,
     has_target: bool,
+    term_size: (u16, u16),
+    zoom_pct: u32,
+    is_logging: bool,
     zen_mode: bool,
     broadcast: bool,
     firmware_lock: Option<&FirmwareLockInfo>,
@@ -87,7 +92,7 @@ pub fn show_status_bar(
                         .inner_margin(Margin::symmetric(6, 1))
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new("Broadcast")
+                                RichText::new("群发中")
                                     .color(COLOR_CONNECTING)
                                     .size(11.0)
                                     .strong(),
@@ -134,25 +139,80 @@ pub fn show_status_bar(
                         );
 
                         if show_disconnect {
-                            let btn = Button::new(
-                                RichText::new("Disconnect").color(TEXT_MUTED).size(11.5),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE);
-                            if ui.add(btn).clicked() {
+                            let btn =
+                                Button::new(RichText::new("断开").color(TEXT_MUTED).size(11.5))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE);
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
                                 action = StatusBarAction::Disconnect;
                             }
                         }
                         if show_reconnect {
-                            let btn = Button::new(
-                                RichText::new("Reconnect").color(TEXT_PRIMARY).size(11.5),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE);
-                            if ui.add(btn).clicked() {
+                            let btn =
+                                Button::new(RichText::new("重连").color(TEXT_PRIMARY).size(11.5))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE);
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
                                 action = StatusBarAction::Reconnect;
                             }
                         }
+
+                        let (log_lbl, log_color) = if is_logging {
+                            ("● 录制中", COLOR_ONLINE)
+                        } else {
+                            ("录制", TEXT_MUTED)
+                        };
+                        let log_tip = if is_logging {
+                            "停止录制会话日志"
+                        } else {
+                            "开始录制输出到 workspace/logs/"
+                        };
+                        let log_btn =
+                            Button::new(RichText::new(log_lbl).color(log_color).size(11.5))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE);
+                        if ui
+                            .add(log_btn)
+                            .on_hover_text(log_tip)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            action = StatusBarAction::ToggleLogging;
+                        }
+
+                        if zoom_pct != 100 {
+                            let zoom_btn = Button::new(
+                                RichText::new(format!("{zoom_pct}%"))
+                                    .color(COLOR_CYAN)
+                                    .monospace()
+                                    .size(11.0),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE);
+                            if ui
+                                .add(zoom_btn)
+                                .on_hover_text("重置字体缩放 (Ctrl+0)")
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                action = StatusBarAction::ResetZoom;
+                            }
+                        }
+
+                        ui.label(
+                            RichText::new(format!("{}×{}", term_size.0, term_size.1))
+                                .color(COLOR_IDLE)
+                                .monospace()
+                                .size(11.0),
+                        );
                     }
 
                     if let Some(msg) = toast {
@@ -175,15 +235,19 @@ fn show_confirm_bar(ui: &mut egui::Ui, message: &str) -> StatusBarAction {
         ui.label(RichText::new(message).color(TEXT_PRIMARY).size(12.0));
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let cancel_btn = Button::new(RichText::new("Cancel").color(COLOR_ERROR).size(11.5))
+            let cancel_btn = Button::new(RichText::new("取消").color(COLOR_ERROR).size(11.5))
                 .fill(BG_HOVER)
                 .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(3));
-            if ui.add(cancel_btn).clicked() {
+            if ui
+                .add(cancel_btn)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
                 action = StatusBarAction::ConfirmNo;
             }
             let ok_btn = Button::new(
-                RichText::new("Confirm")
+                RichText::new("确认")
                     .color(COLOR_ONLINE)
                     .size(11.5)
                     .strong(),
@@ -191,7 +255,11 @@ fn show_confirm_bar(ui: &mut egui::Ui, message: &str) -> StatusBarAction {
             .fill(BG_HOVER)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(3));
-            if ui.add(ok_btn).clicked() {
+            if ui
+                .add(ok_btn)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
                 action = StatusBarAction::ConfirmYes;
             }
         });
@@ -242,7 +310,7 @@ fn show_locked_badge(ui: &mut egui::Ui, lock: &FirmwareLockInfo) {
     ui.painter()
         .rect_filled(bar_rect, CornerRadius::same(1), COLOR_CYAN);
     ui.label(
-        RichText::new(format!("Locked: {} | {}", lock.filename, lock.short_sha256))
+        RichText::new(format!("已锁包: {} | {}", lock.filename, lock.short_sha256))
             .color(TEXT_MUTED)
             .monospace()
             .size(11.5),
@@ -316,12 +384,13 @@ fn format_xfer_summary(xfer: &TransferProgress) -> String {
 
 fn stop_button(ui: &mut egui::Ui) -> egui::Response {
     ui.add(
-        Button::new(RichText::new("STOP").color(COLOR_ERROR).size(11.5).strong())
+        Button::new(RichText::new("急停").color(COLOR_ERROR).size(11.5).strong())
             .fill(BG_HOVER)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(3))
             .min_size(Vec2::new(42.0, 18.0)),
     )
+    .on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn format_status_left(
@@ -349,7 +418,7 @@ fn format_status_left(
             }
         };
         let text = if target.is_empty() {
-            "Disconnected".to_string()
+            "未连接".to_string()
         } else {
             target.to_string()
         };
@@ -363,20 +432,20 @@ fn format_status_left(
         }
         SessionState::Connecting => (
             COLOR_CONNECTING,
-            format!("Connecting {target}"),
+            format!("连接中 {target}"),
             COLOR_CONNECTING,
         ),
         SessionState::Reconnecting { attempt, reason } => (
             COLOR_CONNECTING,
-            format!("Reconnecting #{attempt} {target} ({reason})"),
+            format!("重连中 #{attempt} {target} ({reason})"),
             COLOR_CONNECTING,
         ),
         SessionState::Error(err) => (COLOR_ERROR, err.clone(), COLOR_ERROR),
         SessionState::Disconnected => {
             if has_target {
-                (COLOR_ERROR, format!("Disconnected {target}"), TEXT_MUTED)
+                (COLOR_ERROR, format!("已断开 {target}"), TEXT_MUTED)
             } else {
-                (COLOR_IDLE, "Disconnected".to_string(), TEXT_MUTED)
+                (COLOR_IDLE, "未连接".to_string(), TEXT_MUTED)
             }
         }
     }

@@ -11,8 +11,9 @@ use crate::config::TransferConfig;
 use crate::echo_buffer::EchoBuffer;
 use crate::ssh_transport::{
     ActiveConnection, ConnectOutcome, ReconnectWait, RepaintThrottle, WorkerCtx, arm_reconnect,
-    close_connection, connect_interruptible, on_unexpected_drop, process_incoming_bytes,
-    publish_disconnected, publish_error, publish_snapshot, resize_term, sniff_and_feed,
+    clear_pending_zmodem, close_connection, connect_interruptible, on_unexpected_drop,
+    process_incoming_bytes, publish_disconnected, publish_error, publish_snapshot, resize_term,
+    sniff_and_feed,
 };
 pub use crate::ssh_transport::{SessionBridge, SharedTerm, TermEventProxy, TermSize, lock_term};
 use crate::zmodem_bridge::{TransferOutcome, TransferProgress};
@@ -26,6 +27,7 @@ pub struct ConnectParams {
     pub port: u16,
     pub username: String,
     pub password: String,
+    pub identity_file: String,
     pub cols: u16,
     pub rows: u16,
     pub auto_reconnect: bool,
@@ -43,8 +45,8 @@ pub enum UiCmd {
         rows: u16,
     },
     UpdateTransferConfig(TransferConfig),
-    SendZmodemFile {
-        path: PathBuf,
+    SendZmodemFiles {
+        paths: Vec<PathBuf>,
         done: Option<oneshot::Sender<bool>>,
     },
     ExpectZmodemReceive {
@@ -141,6 +143,34 @@ impl SshSessionHandle {
         &self.term
     }
 
+    pub fn is_logging(&self) -> bool {
+        self.echo.is_logging()
+    }
+
+    pub fn toggle_logging(&self, host_hint: Option<&str>) -> Result<Option<PathBuf>, String> {
+        if self.echo.is_logging() {
+            self.echo.set_log_file(None)?;
+            return Ok(None);
+        }
+        let host_part: String = host_hint
+            .unwrap_or("session")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let path = PathBuf::from("workspace")
+            .join("logs")
+            .join(format!("{host_part}_{ts}.log"));
+        self.echo.set_log_file(Some(path.clone()))?;
+        Ok(Some(path))
+    }
+
     pub fn snapshot(&self) -> SessionSnapshot {
         self.snapshot_rx.borrow().clone()
     }
@@ -167,6 +197,10 @@ impl SshSessionHandle {
 
     pub fn update_transfer_config(&self, cfg: TransferConfig) -> Result<(), String> {
         self.send_cmd(UiCmd::UpdateTransferConfig(cfg))
+    }
+
+    pub fn queue_zmodem_files(&self, paths: Vec<PathBuf>) -> Result<(), String> {
+        self.send_cmd(UiCmd::SendZmodemFiles { paths, done: None })
     }
 
     pub fn cancel_transfer(&self) -> Result<(), String> {
@@ -209,7 +243,7 @@ async fn session_worker(
         echo,
         parser: ansi::Processor::new(),
         transfer_cfg,
-        forced_send_file: None,
+        forced_send_files: None,
         pending_receive: None,
         connected_epoch: 0,
         notice_seq: 0,
@@ -269,18 +303,20 @@ async fn session_worker(
                         UiCmd::Resize { cols, rows } => {
                             resize_term(&w.term, cols, rows, last_params.as_mut());
                             if let Err(err) = conn.channel.window_change(u32::from(cols), u32::from(rows), 0, 0).await {
-                                publish_error(&mut w, format!("SSH resize error: {err}"), last_params.as_ref());
+                                active = None;
+                                on_unexpected_drop(&mut w, last_params.as_ref(), format!("SSH resize error: {err}"), &mut reconnect_wait);
                             }
                         }
                         UiCmd::UpdateTransferConfig(cfg) => w.transfer_cfg = cfg,
-                        UiCmd::SendZmodemFile { path, done } => {
-                            w.forced_send_file = Some((path, done));
+                        UiCmd::SendZmodemFiles { paths, done } => {
+                            w.forced_send_files = Some((paths, done));
                         }
                         UiCmd::ExpectZmodemReceive { save_name, done } => {
                             w.pending_receive = Some((save_name, done));
                         }
-                        UiCmd::CancelTransfer => {}
+                        UiCmd::CancelTransfer => clear_pending_zmodem(&mut w),
                         UiCmd::Disconnect => {
+                            clear_pending_zmodem(&mut w);
                             if let Some(old) = active.take() {
                                 close_connection(old).await;
                             }
@@ -288,6 +324,7 @@ async fn session_worker(
                             publish_disconnected(&mut w, last_params.as_ref());
                         }
                         UiCmd::Connect(params) => {
+                            clear_pending_zmodem(&mut w);
                             if let Some(old) = active.take() {
                                 close_connection(old).await;
                             }
@@ -312,7 +349,12 @@ async fn session_worker(
                                 let outcome = dispatch_zmodem(&mut w, conn, &mut cmd_rx, trigger, &init_bytes).await;
                                 sniff_tail.clear();
                                 match outcome {
-                                    TransferOutcome::Completed(msg) => set_notice_and_publish(&mut w, conn, msg),
+                                    TransferOutcome::Completed { msg, trailing } => {
+                                        if !trailing.is_empty() {
+                                            process_incoming_bytes(&w.term, &w.echo, &mut w.parser, &trailing);
+                                        }
+                                        set_notice_and_publish(&mut w, conn, msg);
+                                    }
                                     TransferOutcome::Canceled => set_notice_and_publish(&mut w, conn, "Transfer canceled".to_string()),
                                     TransferOutcome::Failed(err) => set_notice_and_publish(&mut w, conn, err),
                                     TransferOutcome::ConnectionClosed => {
@@ -359,22 +401,25 @@ async fn session_worker(
                             }
                         }
                         UiCmd::Disconnect => {
+                            clear_pending_zmodem(&mut w);
                             reconnect_wait = None;
                             publish_disconnected(&mut w, last_params.as_ref());
                         }
                         UiCmd::Connect(params) => {
+                            clear_pending_zmodem(&mut w);
                             reconnect_wait = None;
                             pending_connect = Some((params, None));
                         }
                         UiCmd::Resize { cols, rows } => resize_term(&w.term, cols, rows, last_params.as_mut()),
                         UiCmd::UpdateTransferConfig(cfg) => w.transfer_cfg = cfg,
-                        UiCmd::SendZmodemFile { path, done } => {
-                            w.forced_send_file = Some((path, done));
+                        UiCmd::SendZmodemFiles { paths, done } => {
+                            w.forced_send_files = Some((paths, done));
                         }
                         UiCmd::ExpectZmodemReceive { save_name, done } => {
                             w.pending_receive = Some((save_name, done));
                         }
-                        UiCmd::SendBytes(_) | UiCmd::CancelTransfer => {}
+                        UiCmd::SendBytes(_) => {}
+                        UiCmd::CancelTransfer => clear_pending_zmodem(&mut w),
                         UiCmd::Shutdown => break,
                     }
                 }
@@ -384,7 +429,10 @@ async fn session_worker(
                 break;
             };
             match cmd {
-                UiCmd::Connect(params) => pending_connect = Some((params, None)),
+                UiCmd::Connect(params) => {
+                    clear_pending_zmodem(&mut w);
+                    pending_connect = Some((params, None));
+                }
                 UiCmd::ReconnectNow => {
                     if let Some(params) = last_params.clone() {
                         pending_connect = Some((params, None));
@@ -394,14 +442,18 @@ async fn session_worker(
                     resize_term(&w.term, cols, rows, last_params.as_mut())
                 }
                 UiCmd::UpdateTransferConfig(cfg) => w.transfer_cfg = cfg,
-                UiCmd::SendZmodemFile { path, done } => {
-                    w.forced_send_file = Some((path, done));
+                UiCmd::SendZmodemFiles { paths, done } => {
+                    w.forced_send_files = Some((paths, done));
                 }
                 UiCmd::ExpectZmodemReceive { save_name, done } => {
                     w.pending_receive = Some((save_name, done));
                 }
-                UiCmd::Disconnect => publish_disconnected(&mut w, last_params.as_ref()),
-                UiCmd::SendBytes(_) | UiCmd::CancelTransfer => {}
+                UiCmd::Disconnect => {
+                    clear_pending_zmodem(&mut w);
+                    publish_disconnected(&mut w, last_params.as_ref());
+                }
+                UiCmd::SendBytes(_) => {}
+                UiCmd::CancelTransfer => clear_pending_zmodem(&mut w),
                 UiCmd::Shutdown => break,
             }
         }
@@ -458,7 +510,7 @@ async fn attempt_connect(
         return ConnectOutcome::Shutdown;
     }
 
-    let outcome = connect_interruptible(cmd_rx, &w.term, params).await;
+    let outcome = connect_interruptible(cmd_rx, w, params).await;
     if let ConnectOutcome::Connected(conn) = outcome {
         w.connected_epoch = w.connected_epoch.saturating_add(1);
         let banner = if reconnect_attempt.is_some() {

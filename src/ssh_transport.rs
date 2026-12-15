@@ -48,8 +48,8 @@ impl SessionBridge {
         done: oneshot::Sender<bool>,
     ) -> Result<(), String> {
         self.cmd_tx
-            .send(UiCmd::SendZmodemFile {
-                path,
+            .send(UiCmd::SendZmodemFiles {
+                paths: vec![path],
                 done: Some(done),
             })
             .map_err(|err| format!("session worker unavailable: {err}"))
@@ -81,7 +81,7 @@ pub(crate) struct WorkerCtx {
     pub echo: Arc<EchoBuffer>,
     pub parser: ansi::Processor,
     pub transfer_cfg: TransferConfig,
-    pub forced_send_file: Option<(std::path::PathBuf, Option<oneshot::Sender<bool>>)>,
+    pub forced_send_files: Option<(Vec<std::path::PathBuf>, Option<oneshot::Sender<bool>>)>,
     pub pending_receive: Option<(Option<String>, oneshot::Sender<bool>)>,
     pub connected_epoch: u64,
     pub notice_seq: u64,
@@ -272,6 +272,7 @@ pub(crate) fn resize_term(
 pub(crate) struct RepaintThrottle {
     ctx: egui::Context,
     last_repaint: Option<Instant>,
+    scheduled: bool,
 }
 
 impl RepaintThrottle {
@@ -279,6 +280,7 @@ impl RepaintThrottle {
         Self {
             ctx,
             last_repaint: None,
+            scheduled: false,
         }
     }
 
@@ -286,11 +288,15 @@ impl RepaintThrottle {
         let now = Instant::now();
         match self.last_repaint {
             Some(last) if now.duration_since(last) < MIN_REPAINT_INTERVAL => {
-                self.ctx
-                    .request_repaint_after(MIN_REPAINT_INTERVAL - now.duration_since(last));
+                if !self.scheduled {
+                    self.scheduled = true;
+                    self.ctx
+                        .request_repaint_after(MIN_REPAINT_INTERVAL - now.duration_since(last));
+                }
             }
             _ => {
                 self.last_repaint = Some(now);
+                self.scheduled = false;
                 self.ctx.request_repaint();
             }
         }
@@ -298,6 +304,7 @@ impl RepaintThrottle {
 
     pub fn force(&mut self) {
         self.last_repaint = Some(Instant::now());
+        self.scheduled = false;
         self.ctx.request_repaint();
     }
 
@@ -336,37 +343,55 @@ pub(crate) enum ConnectOutcome {
 
 pub(crate) async fn connect_interruptible(
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCmd>,
-    term: &SharedTerm,
+    w: &mut WorkerCtx,
     params: &ConnectParams,
 ) -> ConnectOutcome {
-    let connect_fut = open_ssh_connection(params);
+    let connect_fut = tokio::time::timeout(Duration::from_secs(10), open_ssh_connection(params));
     tokio::pin!(connect_fut);
 
     loop {
         tokio::select! {
             res = &mut connect_fut => {
                 return match res {
-                    Ok(conn) => ConnectOutcome::Connected(conn),
-                    Err(err) => ConnectOutcome::Failed(err),
+                    Ok(Ok(conn)) => ConnectOutcome::Connected(conn),
+                    Ok(Err(err)) => ConnectOutcome::Failed(err),
+                    Err(_) => ConnectOutcome::Failed(format!(
+                        "connect {}:{} timed out (10s)",
+                        params.host, params.port
+                    )),
                 };
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(UiCmd::Disconnect) => return ConnectOutcome::UserDisconnected,
                     Some(UiCmd::Connect(new_params)) => return ConnectOutcome::Replace(new_params),
-                    Some(UiCmd::Resize { cols, rows }) => resize_term(term, cols, rows, None),
+                    Some(UiCmd::Resize { cols, rows }) => resize_term(&w.term, cols, rows, None),
+                    Some(UiCmd::UpdateTransferConfig(cfg)) => w.transfer_cfg = cfg,
+                    Some(UiCmd::SendZmodemFiles { paths, done }) => {
+                        w.forced_send_files = Some((paths, done));
+                    }
+                    Some(UiCmd::ExpectZmodemReceive { save_name, done }) => {
+                        w.pending_receive = Some((save_name, done));
+                    }
+                    Some(UiCmd::CancelTransfer) => clear_pending_zmodem(w),
                     Some(UiCmd::Shutdown) | None => return ConnectOutcome::Shutdown,
-                    Some(
-                        UiCmd::ReconnectNow
-                        | UiCmd::SendBytes(_)
-                        | UiCmd::UpdateTransferConfig(_)
-                        | UiCmd::SendZmodemFile { .. }
-                        | UiCmd::ExpectZmodemReceive { .. }
-                        | UiCmd::CancelTransfer,
-                    ) => {}
+                    Some(UiCmd::ReconnectNow | UiCmd::SendBytes(_)) => {}
                 }
             }
         }
+    }
+}
+
+pub(crate) fn clear_pending_zmodem(w: &mut WorkerCtx) {
+    if let Some((_, Some(tx))) = w.forced_send_files.take()
+        && tx.send(false).is_err()
+    {
+        eprintln!("cleared forced_send_files waiter already dropped");
+    }
+    if let Some((_, tx)) = w.pending_receive.take()
+        && tx.send(false).is_err()
+    {
+        eprintln!("cleared pending_receive waiter already dropped");
     }
 }
 
@@ -374,6 +399,7 @@ async fn open_ssh_connection(params: &ConnectParams) -> Result<ActiveConnection,
     let config = Arc::new(client::Config {
         inactivity_timeout: Some(Duration::from_secs(3600)),
         keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 3,
         ..client::Config::default()
     });
 
@@ -385,12 +411,33 @@ async fn open_ssh_connection(params: &ConnectParams) -> Result<ActiveConnection,
     .await
     .map_err(|err| format!("connect {}:{} failed: {err}", params.host, params.port))?;
 
-    let auth_res = handle
-        .authenticate_password(&params.username, &params.password)
-        .await
-        .map_err(|err| format!("auth error: {err}"))?;
+    let mut authenticated = false;
+    let key_path = params.identity_file.trim();
+    if !key_path.is_empty() {
+        let key = russh::keys::load_secret_key(key_path, None)
+            .map_err(|err| format!("load SSH key {key_path} failed: {err}"))?;
+        let hash_alg = handle
+            .best_supported_rsa_hash()
+            .await
+            .map_err(|err| format!("negotiate key hash failed: {err}"))?
+            .flatten();
+        let pk = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+        let key_res = handle
+            .authenticate_publickey(&params.username, pk)
+            .await
+            .map_err(|err| format!("publickey auth error: {err}"))?;
+        authenticated = key_res.success();
+    }
 
-    if !auth_res.success() {
+    if !authenticated {
+        let auth_res = handle
+            .authenticate_password(&params.username, &params.password)
+            .await
+            .map_err(|err| format!("auth error: {err}"))?;
+        authenticated = auth_res.success();
+    }
+
+    if !authenticated {
         return Err(format!("authentication rejected for {}", params.username));
     }
 
@@ -426,14 +473,22 @@ async fn open_ssh_connection(params: &ConnectParams) -> Result<ActiveConnection,
 }
 
 pub(crate) async fn close_connection(conn: ActiveConnection) {
-    if let Err(err) = conn.channel.eof().await {
-        eprintln!("SSH channel eof error: {err}");
-    }
-    if let Err(err) = conn
-        .handle
-        .disconnect(russh::Disconnect::ByApplication, "closed by user", "en")
+    let close_fut = async {
+        if let Err(err) = conn.channel.eof().await {
+            eprintln!("SSH channel eof error: {err}");
+        }
+        if let Err(err) = conn
+            .handle
+            .disconnect(russh::Disconnect::ByApplication, "closed by user", "en")
+            .await
+        {
+            eprintln!("SSH disconnect error: {err}");
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(2), close_fut)
         .await
+        .is_err()
     {
-        eprintln!("SSH disconnect error: {err}");
+        eprintln!("SSH close_connection timed out after 2s");
     }
 }

@@ -19,6 +19,20 @@ pub fn format_paste_bytes(raw: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+fn xterm_modifier_code(modifiers: Modifiers) -> Option<u8> {
+    let mut mask = 0u8;
+    if modifiers.shift {
+        mask |= 1;
+    }
+    if modifiers.alt {
+        mask |= 2;
+    }
+    if modifiers.ctrl {
+        mask |= 4;
+    }
+    if mask == 0 { None } else { Some(mask + 1) }
+}
+
 pub fn encode_key(key: Key, modifiers: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     if modifiers.ctrl && !modifiers.alt {
         let ctrl_byte = match key {
@@ -54,6 +68,42 @@ pub fn encode_key(key: Key, modifiers: Modifiers, app_cursor: bool) -> Option<Ve
         };
         if let Some(byte) = ctrl_byte {
             return Some(vec![byte]);
+        }
+    }
+
+    if modifiers.alt && !modifiers.ctrl {
+        if key == Key::Backspace {
+            return Some(vec![0x1B, 0x7F]);
+        }
+        if let Some(ch) = alt_ascii_key(key, modifiers.shift) {
+            return Some(vec![0x1B, ch]);
+        }
+    }
+
+    if key == Key::Tab && modifiers.shift {
+        return Some(b"\x1b[Z".to_vec());
+    }
+
+    if let Some(mod_code) = xterm_modifier_code(modifiers) {
+        if let Some(letter) = match key {
+            Key::ArrowUp => Some(b'A'),
+            Key::ArrowDown => Some(b'B'),
+            Key::ArrowRight => Some(b'C'),
+            Key::ArrowLeft => Some(b'D'),
+            Key::Home => Some(b'H'),
+            Key::End => Some(b'F'),
+            _ => None,
+        } {
+            return Some(format!("\x1b[1;{mod_code}{}", letter as char).into_bytes());
+        }
+        if let Some(tilde_num) = match key {
+            Key::Insert => Some(2),
+            Key::Delete => Some(3),
+            Key::PageUp => Some(5),
+            Key::PageDown => Some(6),
+            _ => None,
+        } {
+            return Some(format!("\x1b[{tilde_num};{mod_code}~").into_bytes());
         }
     }
 
@@ -114,11 +164,66 @@ pub fn encode_key(key: Key, modifiers: Modifiers, app_cursor: bool) -> Option<Ve
     Some(bytes.to_vec())
 }
 
-pub fn resolve_color(color: AnsiColor) -> Color32 {
+fn alt_ascii_key(key: Key, shift: bool) -> Option<u8> {
+    let base = match key {
+        Key::A => b'a',
+        Key::B => b'b',
+        Key::C => b'c',
+        Key::D => b'd',
+        Key::E => b'e',
+        Key::F => b'f',
+        Key::G => b'g',
+        Key::H => b'h',
+        Key::I => b'i',
+        Key::J => b'j',
+        Key::K => b'k',
+        Key::L => b'l',
+        Key::M => b'm',
+        Key::N => b'n',
+        Key::O => b'o',
+        Key::P => b'p',
+        Key::Q => b'q',
+        Key::R => b'r',
+        Key::S => b's',
+        Key::T => b't',
+        Key::U => b'u',
+        Key::V => b'v',
+        Key::W => b'w',
+        Key::X => b'x',
+        Key::Y => b'y',
+        Key::Z => b'z',
+        Key::Period => return Some(b'.'),
+        _ => return None,
+    };
+    Some(if shift {
+        base.to_ascii_uppercase()
+    } else {
+        base
+    })
+}
+
+pub fn resolve_color(color: AnsiColor, bold: bool) -> Color32 {
     match color {
         AnsiColor::Spec(Rgb { r, g, b }) => Color32::from_rgb(r, g, b),
-        AnsiColor::Named(named) => named_color(named),
-        AnsiColor::Indexed(idx) => indexed_color(idx),
+        AnsiColor::Named(named) => named_color(if bold { brighten_named(named) } else { named }),
+        AnsiColor::Indexed(idx) => {
+            let effective = if bold && idx < 8 { idx + 8 } else { idx };
+            indexed_color(effective)
+        }
+    }
+}
+
+fn brighten_named(named: NamedColor) -> NamedColor {
+    match named {
+        NamedColor::Black => NamedColor::BrightBlack,
+        NamedColor::Red => NamedColor::BrightRed,
+        NamedColor::Green => NamedColor::BrightGreen,
+        NamedColor::Yellow => NamedColor::BrightYellow,
+        NamedColor::Blue => NamedColor::BrightBlue,
+        NamedColor::Magenta => NamedColor::BrightMagenta,
+        NamedColor::Cyan => NamedColor::BrightCyan,
+        NamedColor::White => NamedColor::BrightWhite,
+        other => other,
     }
 }
 
@@ -190,7 +295,9 @@ fn indexed_color(idx: u8) -> Color32 {
 
 #[cfg(test)]
 mod tests {
-    use super::format_paste_bytes;
+    use eframe::egui::{Key, Modifiers};
+
+    use super::{encode_key, format_paste_bytes};
 
     #[test]
     fn normalizes_crlf_and_lf_to_cr() {
@@ -202,6 +309,22 @@ mod tests {
         assert_eq!(
             format_paste_bytes("ls\r\n", true),
             b"\x1b[200~ls\r\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn encodes_xterm_modifiers_and_alt_keys() {
+        assert_eq!(
+            encode_key(Key::ArrowLeft, Modifiers::CTRL, false),
+            Some(b"\x1b[1;5D".to_vec())
+        );
+        assert_eq!(
+            encode_key(Key::Tab, Modifiers::SHIFT, false),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            encode_key(Key::B, Modifiers::ALT, false),
+            Some(b"\x1bb".to_vec())
         );
     }
 }

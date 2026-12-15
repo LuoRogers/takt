@@ -88,10 +88,10 @@ impl LuaRunHandle {
 
         runtime.spawn(async move {
             let outcome = run_lua_script(host_ctx).await;
-            if state_tx.send(None).is_ok() {
+            if finish_tx.send(Some(outcome)).is_ok() {
                 ctx.request_repaint();
             }
-            if finish_tx.send(Some(outcome)).is_ok() {
+            if state_tx.send(None).is_ok() {
                 ctx.request_repaint();
             }
         });

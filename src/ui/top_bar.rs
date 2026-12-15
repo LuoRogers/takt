@@ -1,6 +1,6 @@
 use eframe::egui::{
     self, Align, Area, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order,
-    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Vec2,
+    Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
 use crate::config::{AppConfig, is_short_code_input};
@@ -34,6 +34,10 @@ pub enum TopBarAction {
     ConnectHistory(String),
     SelectTab(usize),
     CloseTab(usize),
+    CloseOtherTabs(usize),
+    DuplicateTab(usize),
+    ReconnectTab(usize),
+    ClearTab(usize),
     NewTab,
     ToggleCmdPanel,
     SaveConfig(AppConfig),
@@ -44,6 +48,7 @@ pub fn show_top_bar(
     ui: &mut egui::Ui,
     config: &AppConfig,
     target_input: &mut String,
+    focus_target_input: &mut bool,
     history: &[String],
     tabs: &[TabVisual],
     cmd_panel_open: bool,
@@ -89,15 +94,17 @@ pub fn show_top_bar(
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         if show_prefix {
-                            let prefix_resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&config.connection.ip_prefix)
-                                        .color(TEXT_MUTED)
-                                        .monospace()
-                                        .size(12.5),
+                            let prefix_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&config.connection.ip_prefix)
+                                            .color(TEXT_MUTED)
+                                            .monospace()
+                                            .size(12.5),
+                                    )
+                                    .sense(Sense::click()),
                                 )
-                                .sense(Sense::click()),
-                            );
+                                .on_hover_cursor(CursorIcon::Text);
                             if prefix_resp.clicked() {
                                 prefix_clicked = true;
                             }
@@ -107,7 +114,7 @@ pub fn show_top_bar(
                             .frame(Frame::NONE)
                             .desired_width(if show_prefix { 76.0 } else { 156.0 })
                             .hint_text(
-                                RichText::new(if show_prefix { "25" } else { "host:port" })
+                                RichText::new(if show_prefix { "25" } else { "主机:端口" })
                                     .color(COLOR_IDLE)
                                     .monospace()
                                     .size(12.0),
@@ -115,7 +122,8 @@ pub fn show_top_bar(
                             .font(egui::FontId::monospace(12.5))
                             .text_color(TEXT_PRIMARY);
                         let resp = ui.add(edit);
-                        if prefix_clicked {
+                        if prefix_clicked || *focus_target_input {
+                            *focus_target_input = false;
                             resp.request_focus();
                         }
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -126,7 +134,7 @@ pub fn show_top_bar(
                         }
                         if !history.is_empty()
                             && chevron_button(ui, *history_open)
-                                .on_hover_text("Recent hosts")
+                                .on_hover_text("历史连接")
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .clicked()
                         {
@@ -139,12 +147,23 @@ pub fn show_top_bar(
 
                 ui.add_space(4.0);
 
-                for (idx, tab) in tabs.iter().enumerate() {
-                    let tab_action = show_tab_pill(ui, idx, tab);
-                    if !matches!(tab_action, TopBarAction::None) {
-                        action = tab_action;
-                    }
-                }
+                let tabs_max_w = (ui.available_width() - 96.0).max(80.0);
+                let tab_count = tabs.len();
+                ScrollArea::horizontal()
+                    .id_salt("takt_tab_scroll")
+                    .max_width(tabs_max_w)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (idx, tab) in tabs.iter().enumerate() {
+                                let tab_action = show_tab_pill(ui, idx, tab, tab_count);
+                                if !matches!(tab_action, TopBarAction::None) {
+                                    action = tab_action;
+                                }
+                            }
+                        });
+                    });
 
                 let add_btn = Button::new(RichText::new("+").color(TEXT_MUTED).size(14.0))
                     .fill(Color32::TRANSPARENT)
@@ -153,7 +172,7 @@ pub fn show_top_bar(
                     .min_size(Vec2::new(24.0, 22.0));
                 if ui
                     .add(add_btn)
-                    .on_hover_text("New tab")
+                    .on_hover_text("新建标签 (Ctrl+T)")
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .clicked()
                 {
@@ -173,7 +192,7 @@ pub fn show_top_bar(
                         .min_size(Vec2::new(24.0, 22.0));
                     let gear_resp = ui
                         .add(gear_btn)
-                        .on_hover_text("Settings")
+                        .on_hover_text("设置")
                         .on_hover_cursor(CursorIcon::PointingHand);
                     gear_anchor = gear_resp.rect.right_bottom() + Vec2::new(-350.0, 6.0);
                     if gear_resp.clicked() {
@@ -185,7 +204,7 @@ pub fn show_top_bar(
                     }
 
                     if drawer_toggle_button(ui, cmd_panel_open)
-                        .on_hover_text("Toggle commands")
+                        .on_hover_text("切换命令面板")
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                     {
@@ -213,59 +232,136 @@ pub fn show_top_bar(
     action
 }
 
-fn show_tab_pill(ui: &mut egui::Ui, idx: usize, tab: &TabVisual) -> TopBarAction {
-    let bg = if tab.active {
-        BG_HOVER
-    } else {
-        Color32::TRANSPARENT
-    };
-    let text_color = if tab.active { TEXT_PRIMARY } else { TEXT_MUTED };
+fn show_tab_pill(ui: &mut egui::Ui, idx: usize, tab: &TabVisual, tab_count: usize) -> TopBarAction {
     let dot_color = tab_dot_color(&tab.state, tab.has_target);
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let mut action = TopBarAction::None;
+    let mut body_hovered = false;
+    let mut close_hovered = false;
 
     let frame = Frame::NONE
-        .fill(bg)
+        .fill(Color32::TRANSPARENT)
         .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(8, 3));
+        .inner_margin(Margin::symmetric(7, 3));
 
-    let mut close_clicked = false;
     let inner = frame.show(ui, |ui| {
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-            ui.painter()
-                .circle_filled(dot_rect.center(), 3.2, dot_color);
-            ui.label(
-                RichText::new(&tab.label)
-                    .color(text_color)
-                    .monospace()
-                    .size(12.5),
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            let body = ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.2, dot_color);
+                let text_color = if tab.active { TEXT_PRIMARY } else { TEXT_MUTED };
+                ui.label(
+                    RichText::new(&tab.label)
+                        .color(text_color)
+                        .monospace()
+                        .size(12.5),
+                );
+            });
+            let body_resp = ui
+                .interact(
+                    body.response.rect,
+                    Id::new(("takt_tab_body", idx)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            body_hovered = body_resp.hovered();
+            if body_resp.middle_clicked() {
+                action = TopBarAction::CloseTab(idx);
+            } else if body_resp.clicked() {
+                action = TopBarAction::SelectTab(idx);
+            }
+            body_resp.context_menu(|ui| {
+                if tab.has_target {
+                    if ctx_menu_item(ui, "复制标签").clicked() {
+                        action = TopBarAction::DuplicateTab(idx);
+                        ui.close();
+                    }
+                    if ctx_menu_item(ui, "重新连接").clicked() {
+                        action = TopBarAction::ReconnectTab(idx);
+                        ui.close();
+                    }
+                }
+                if ctx_menu_item(ui, "清空缓冲").clicked() {
+                    action = TopBarAction::ClearTab(idx);
+                    ui.close();
+                }
+                ui.separator();
+                if tab_count > 1 && ctx_menu_item(ui, "关闭其他标签").clicked() {
+                    action = TopBarAction::CloseOtherTabs(idx);
+                    ui.close();
+                }
+                if ctx_menu_item(ui, "关闭标签").clicked() {
+                    action = TopBarAction::CloseTab(idx);
+                    ui.close();
+                }
+            });
+
+            let (close_rect, close_resp) =
+                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+            let close_resp = close_resp
+                .on_hover_text("关闭标签 (Ctrl+W)")
+                .on_hover_cursor(CursorIcon::PointingHand);
+            close_hovered = close_resp.hovered();
+            if close_hovered {
+                ui.painter().rect_filled(
+                    close_rect,
+                    CornerRadius::same(3),
+                    Color32::from_rgb(0x32, 0x38, 0x44),
+                );
+            }
+            let x_color = if close_hovered {
+                COLOR_ERROR
+            } else if tab.active {
+                TEXT_MUTED
+            } else {
+                COLOR_IDLE
+            };
+            let c = close_rect.center();
+            let d = 3.0;
+            let stroke = Stroke::new(1.25, x_color);
+            ui.painter().line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                stroke,
             );
-            let close_btn = Button::new(RichText::new("×").color(TEXT_MUTED).size(12.0))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE)
-                .min_size(Vec2::new(14.0, 14.0));
-            if ui.add(close_btn).clicked() {
-                close_clicked = true;
+            ui.painter().line_segment(
+                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                stroke,
+            );
+            if close_resp.clicked() || close_resp.middle_clicked() {
+                action = TopBarAction::CloseTab(idx);
             }
         });
     });
 
-    if close_clicked {
-        return TopBarAction::CloseTab(idx);
+    let pill_bg = if tab.active {
+        BG_HOVER
+    } else if body_hovered || close_hovered {
+        Color32::from_rgb(0x1E, 0x22, 0x2A)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if pill_bg != Color32::TRANSPARENT {
+        ui.painter().set(
+            bg_idx,
+            Shape::rect_filled(inner.response.rect, CornerRadius::same(4), pill_bg),
+        );
     }
 
-    let resp = ui.interact(
-        inner.response.rect,
-        Id::new(("takt_tab", idx)),
-        Sense::click(),
-    );
-    if resp.middle_clicked() {
-        return TopBarAction::CloseTab(idx);
-    }
-    if resp.clicked() {
-        return TopBarAction::SelectTab(idx);
-    }
-    TopBarAction::None
+    action
+}
+
+fn ctx_menu_item(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(label).color(TEXT_PRIMARY).size(12.0))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .min_size(Vec2::new(130.0, 22.0)),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn tab_dot_color(state: &SessionState, has_target: bool) -> Color32 {
@@ -289,7 +385,7 @@ fn show_history_popup(
     history: &[String],
     open: &mut bool,
 ) -> Option<String> {
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         *open = false;
         return None;
     }
@@ -315,7 +411,11 @@ fn show_history_popup(
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE)
                         .min_size(Vec2::new(180.0, 22.0));
-                        if ui.add(btn).clicked() {
+                        if ui
+                            .add(btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             selected = Some(entry.clone());
                             *open = false;
                         }

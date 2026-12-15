@@ -5,5 +5,7 @@ pub mod session_actions;
 pub mod settings_popover;
 pub mod status_bar;
 pub mod term_codec;
+pub mod term_render;
+pub mod term_search;
 pub mod terminal;
 pub mod top_bar;

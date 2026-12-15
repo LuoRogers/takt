@@ -170,11 +170,7 @@ fn show_search_bar(
                 let edit = TextEdit::singleline(&mut state.search)
                     .frame(Frame::NONE)
                     .desired_width(avail_w)
-                    .hint_text(
-                        RichText::new("Search commands...")
-                            .color(COLOR_IDLE)
-                            .size(12.5),
-                    )
+                    .hint_text(RichText::new("搜索命令...").color(COLOR_IDLE).size(12.5))
                     .font(egui::FontId::proportional(12.5))
                     .text_color(TEXT_PRIMARY);
                 let resp = ui.add(edit);
@@ -218,7 +214,7 @@ fn show_search_bar(
                             13.0,
                             [18.0, 18.0],
                         )
-                        .on_hover_text("Clear")
+                        .on_hover_text("清空")
                         .clicked()
                         {
                             state.search.clear();
@@ -253,7 +249,7 @@ fn show_group_and_tools_row(
         ui.allocate_ui(Vec2::new(groups_w, 24.0), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                if group_capsule(ui, "All", state.selected_group.is_none()).clicked() {
+                if group_capsule(ui, "全部", state.selected_group.is_none()).clicked() {
                     state.selected_group = None;
                     state.selected_idx = 0;
                 }
@@ -276,9 +272,9 @@ fn show_group_and_tools_row(
                 (TEXT_MUTED, Color32::TRANSPARENT)
             };
             let bc_tip = if state.broadcast {
-                "Broadcast ON (click to disable)"
+                "群发已开启（点击关闭）"
             } else {
-                "Broadcast to all connected tabs"
+                "群发至所有已连接标签"
             };
             if flat_btn(ui, "((•))", bc_color, bc_fill, 11.5, [28.0, 22.0])
                 .on_hover_text(bc_tip)
@@ -294,7 +290,7 @@ fn show_group_and_tools_row(
                 14.0,
                 [22.0, 22.0],
             )
-            .on_hover_text("New command")
+            .on_hover_text("新建命令")
             .clicked()
             {
                 state.editor = Some(CmdEditorDraft::new_empty(
@@ -343,7 +339,13 @@ fn show_command_row(
 ) -> (CmdPanelAction, bool) {
     let avail_w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, ROW_HEIGHT), Sense::click());
-    let row_hovered = ui.rect_contains_pointer(rect);
+    if kb_selected {
+        resp.scroll_to_me(None);
+    }
+    let row_hovered = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
     if row_hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -366,9 +368,9 @@ fn show_command_row(
     child_ui.spacing_mut().item_spacing.x = 7.0;
 
     let (star_char, star_color, star_tip) = if item.pinned {
-        ("★", COLOR_CYAN, "Unpin")
+        ("★", COLOR_CYAN, "取消置顶")
     } else {
-        ("☆", COLOR_IDLE, "Pin to top")
+        ("☆", COLOR_IDLE, "置顶")
     };
     if flat_btn(
         &mut child_ui,
@@ -384,8 +386,13 @@ fn show_command_row(
         star_clicked = true;
     }
 
+    let rz_count = match &item.action {
+        Action::Send { rz_files, .. } => rz_files.len(),
+        Action::Lua { .. } => 0,
+    };
     let dot_color = match &item.action {
         Action::Lua { .. } => COLOR_CYAN,
+        Action::Send { rz_files, .. } if !rz_files.is_empty() => COLOR_CYAN,
         Action::Send { enter: true, .. } => COLOR_ONLINE,
         Action::Send { enter: false, .. } => TEXT_MUTED,
     };
@@ -413,11 +420,20 @@ fn show_command_row(
                 12.0,
                 [22.0, 20.0],
             )
-            .on_hover_text("Edit command")
+            .on_hover_text("编辑命令")
             .clicked()
             {
                 edit_clicked = true;
             }
+        });
+    } else if rz_count > 0 {
+        child_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("↑{rz_count}"))
+                    .color(COLOR_CYAN)
+                    .monospace()
+                    .size(11.0),
+            );
         });
     }
 

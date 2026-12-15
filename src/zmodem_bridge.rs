@@ -57,9 +57,11 @@ pub(crate) async fn run_zmodem_receive(
             }
             Action::WriteFile(bytes) => {
                 let len = bytes.len();
-                if let Some(file) = current_file.as_mut()
-                    && let Err(err) = file.write_all(bytes)
-                {
+                let Some(file) = current_file.as_mut() else {
+                    send_cancel_seq(conn).await;
+                    return TransferOutcome::Failed("received data before file header".to_string());
+                };
+                if let Err(err) = file.write_all(bytes) {
                     drop(current_file.take());
                     send_cancel_seq(conn).await;
                     return TransferOutcome::Failed(format!("disk write error: {err}"));
@@ -122,6 +124,7 @@ pub(crate) async fn run_zmodem_receive(
                 if let Some(mut f) = current_file.take()
                     && let Err(err) = f.flush()
                 {
+                    send_cancel_seq(conn).await;
                     return TransferOutcome::Failed(format!("flush failed: {err}"));
                 }
                 tracker.maybe_emit(
@@ -140,7 +143,10 @@ pub(crate) async fn run_zmodem_receive(
                 } else {
                     format!("Saved {last_saved_name}")
                 };
-                return TransferOutcome::Completed(msg);
+                return TransferOutcome::Completed {
+                    msg,
+                    trailing: rx_buf,
+                };
             }
             Action::Event(Event::Aborted) => {
                 drop(current_file.take());
@@ -197,10 +203,10 @@ pub(crate) async fn run_zmodem_send(
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCmd>,
     initial_bytes: &[u8],
     transfer_cfg: &TransferConfig,
-    forced_file: Option<PathBuf>,
+    forced_files: Option<Vec<PathBuf>>,
     mut on_progress: impl FnMut(TransferProgress),
 ) -> TransferOutcome {
-    let files = match pick_send_files(cmd_rx, transfer_cfg, forced_file).await {
+    let files = match pick_send_files(cmd_rx, transfer_cfg, forced_files).await {
         PickResult::Files(list) if !list.is_empty() => list,
         PickResult::Files(_) | PickResult::Canceled => {
             send_cancel_seq(conn).await;
@@ -315,7 +321,10 @@ pub(crate) async fn run_zmodem_send(
                 } else {
                     format!("Uploaded {last_sent_name}")
                 };
-                return TransferOutcome::Completed(msg);
+                return TransferOutcome::Completed {
+                    msg,
+                    trailing: rx_buf,
+                };
             }
             Action::Event(Event::Aborted) => return TransferOutcome::Canceled,
             Action::Idle => {
@@ -406,14 +415,18 @@ enum PickResult {
 async fn pick_send_files(
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCmd>,
     cfg: &TransferConfig,
-    forced_file: Option<PathBuf>,
+    forced_files: Option<Vec<PathBuf>>,
 ) -> PickResult {
-    if let Some(path) = forced_file {
-        return if path.is_file() {
-            PickResult::Files(vec![path])
-        } else {
-            PickResult::Failed(format!("file not found: {}", path.display()))
-        };
+    if let Some(paths) = forced_files {
+        if paths.is_empty() {
+            return PickResult::Canceled;
+        }
+        for path in &paths {
+            if !path.is_file() {
+                return PickResult::Failed(format!("file not found: {}", path.display()));
+            }
+        }
+        return PickResult::Files(paths);
     }
 
     if cfg.batch_lock_enabled && !cfg.batch_firmware.trim().is_empty() {
@@ -425,10 +438,16 @@ async fn pick_send_files(
         };
     }
 
-    let mut picker = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_files());
+    let (pick_tx, mut pick_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let picked = rfd::FileDialog::new().pick_files();
+        if pick_tx.send(picked).is_err() {
+            eprintln!("rfd pick_files result dropped after transfer cancel");
+        }
+    });
     loop {
         tokio::select! {
-            res = &mut picker => {
+            res = &mut pick_rx => {
                 return match res {
                     Ok(Some(list)) => PickResult::Files(list),
                     Ok(None) => PickResult::Canceled,

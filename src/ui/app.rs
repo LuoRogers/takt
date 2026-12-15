@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Frame, Key};
+use eframe::egui::{
+    self, Button, Color32, CornerRadius, CursorIcon, Frame, Key, RichText, Stroke, Vec2,
+};
 
 use crate::commands::{COMMANDS_FILE_NAME, CommandItem, save as save_commands};
 use crate::config::{
@@ -37,6 +39,7 @@ pub struct TaktApp {
     local_error: Option<String>,
     hover_preview: Option<String>,
     focus_terminal_next: bool,
+    focus_target_input_next: bool,
 }
 
 impl TaktApp {
@@ -58,7 +61,7 @@ impl TaktApp {
             }
         };
 
-        let first_tab = TabSession::new(&runtime, ctx.clone(), config.transfer.clone());
+        let first_tab = TabSession::new_default(&runtime, ctx.clone(), config.transfer.clone());
         let config_draft = ConfigDraft::from_config(&config);
 
         let mut app = Self {
@@ -79,6 +82,7 @@ impl TaktApp {
             local_error,
             hover_preview: None,
             focus_terminal_next: false,
+            focus_target_input_next: false,
         };
         app.firmware_lock
             .refresh(&app.runtime, &ctx, &app.config.transfer);
@@ -123,7 +127,14 @@ impl TaktApp {
         };
 
         if !self.tabs[self.active_tab].is_idle() {
-            let tab = TabSession::new(&self.runtime, ctx.clone(), self.config.transfer.clone());
+            let (cols, rows) = self.tabs[self.active_tab].terminal.size();
+            let tab = TabSession::new(
+                &self.runtime,
+                ctx.clone(),
+                self.config.transfer.clone(),
+                cols,
+                rows,
+            );
             self.tabs.push(tab);
             self.active_tab = self.tabs.len() - 1;
         }
@@ -149,6 +160,7 @@ impl TaktApp {
             port: resolved.port,
             username,
             password: self.config.connection.password.clone(),
+            identity_file: self.config.connection.identity_file.clone(),
             cols,
             rows,
             auto_reconnect: self.config.connection.auto_reconnect,
@@ -172,9 +184,17 @@ impl TaktApp {
     }
 
     fn add_new_tab(&mut self, ctx: &egui::Context) {
-        let tab = TabSession::new(&self.runtime, ctx.clone(), self.config.transfer.clone());
+        let (cols, rows) = self.tabs[self.active_tab].terminal.size();
+        let tab = TabSession::new(
+            &self.runtime,
+            ctx.clone(),
+            self.config.transfer.clone(),
+            cols,
+            rows,
+        );
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
+        self.local_error = None;
         self.focus_terminal_next = true;
     }
 
@@ -182,6 +202,7 @@ impl TaktApp {
         if idx >= self.tabs.len() {
             return;
         }
+        let (cols, rows) = self.tabs[idx].terminal.size();
         let mut removed = self.tabs.remove(idx);
         if let Some(lua) = removed.lua_run.take() {
             lua.stop();
@@ -193,6 +214,8 @@ impl TaktApp {
                 &self.runtime,
                 ctx.clone(),
                 self.config.transfer.clone(),
+                cols,
+                rows,
             ));
             self.active_tab = 0;
         } else if self.active_tab >= self.tabs.len() {
@@ -200,14 +223,42 @@ impl TaktApp {
         } else if idx < self.active_tab {
             self.active_tab -= 1;
         }
+        self.local_error = None;
         self.focus_terminal_next = true;
+    }
+
+    fn close_other_tabs(&mut self, ctx: &egui::Context, keep_idx: usize) {
+        if keep_idx >= self.tabs.len() {
+            return;
+        }
+        for idx in (0..self.tabs.len()).rev() {
+            if idx != keep_idx {
+                self.close_tab(ctx, idx);
+            }
+        }
+    }
+
+    fn duplicate_tab(&mut self, ctx: &egui::Context, idx: usize) {
+        let Some(host) = self.tabs.get(idx).and_then(|t| t.host.clone()) else {
+            return;
+        };
+        self.add_new_tab(ctx);
+        self.connect_target(ctx, &host);
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let mut toggle_zen = false;
         let mut focus_cmd_search = false;
+        let mut open_term_search = false;
+        let mut focus_addr = false;
+        let mut new_tab = false;
         let mut cycle_dir: i32 = 0;
+        let mut jump_tab: Option<usize> = None;
         let mut close_current = false;
+        let overlay_open = self.config_open
+            || self.history_open
+            || self.cmd_panel.editor.is_some()
+            || self.tabs[self.active_tab].terminal.is_search_open();
 
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::NONE, Key::F11) {
@@ -216,13 +267,41 @@ impl TaktApp {
             if i.consume_key(egui::Modifiers::CTRL, Key::K) {
                 focus_cmd_search = true;
             }
-            if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Tab) {
-                cycle_dir = -1;
-            } else if i.consume_key(egui::Modifiers::CTRL, Key::Tab) {
-                cycle_dir = 1;
+            if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::F) {
+                open_term_search = true;
             }
-            if i.consume_key(egui::Modifiers::CTRL, Key::W) {
-                close_current = true;
+            if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::L) {
+                focus_addr = true;
+            }
+            if !overlay_open {
+                if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Tab) {
+                    cycle_dir = -1;
+                } else if i.consume_key(egui::Modifiers::CTRL, Key::Tab) {
+                    cycle_dir = 1;
+                }
+                if i.consume_key(egui::Modifiers::CTRL, Key::W) {
+                    close_current = true;
+                }
+                if i.consume_key(egui::Modifiers::CTRL, Key::T) {
+                    new_tab = true;
+                }
+                let num_keys = [
+                    Key::Num1,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::Num4,
+                    Key::Num5,
+                    Key::Num6,
+                    Key::Num7,
+                    Key::Num8,
+                    Key::Num9,
+                ];
+                for (n, key) in num_keys.into_iter().enumerate() {
+                    if i.consume_key(egui::Modifiers::CTRL, key) {
+                        jump_tab = Some(n);
+                        break;
+                    }
+                }
             }
         });
 
@@ -237,9 +316,27 @@ impl TaktApp {
             self.cmd_panel.open = true;
             self.cmd_panel.focus_search_next = true;
         }
+        if open_term_search {
+            self.tabs[self.active_tab].terminal.open_search();
+        }
+        if focus_addr {
+            self.zen_mode = false;
+            self.focus_target_input_next = true;
+        }
+        if new_tab {
+            self.add_new_tab(ctx);
+        }
+        if let Some(n) = jump_tab
+            && n < self.tabs.len()
+        {
+            self.active_tab = n;
+            self.local_error = None;
+            self.focus_terminal_next = true;
+        }
         if cycle_dir != 0 && self.tabs.len() > 1 {
             let len = self.tabs.len() as i32;
             self.active_tab = ((self.active_tab as i32 + cycle_dir).rem_euclid(len)) as usize;
+            self.local_error = None;
             self.focus_terminal_next = true;
         }
         if close_current {
@@ -299,6 +396,7 @@ impl eframe::App for TaktApp {
                 ui,
                 &self.config,
                 &mut self.target_input,
+                &mut self.focus_target_input_next,
                 &self.history,
                 &tab_visuals,
                 self.cmd_panel.open,
@@ -314,10 +412,29 @@ impl eframe::App for TaktApp {
                 TopBarAction::ConnectHistory(entry) => self.connect_target(&ctx, &entry),
                 TopBarAction::SelectTab(idx) if idx < self.tabs.len() => {
                     self.active_tab = idx;
+                    self.local_error = None;
                     self.focus_terminal_next = true;
                 }
                 TopBarAction::SelectTab(_) => {}
                 TopBarAction::CloseTab(idx) => self.close_tab(&ctx, idx),
+                TopBarAction::CloseOtherTabs(idx) => self.close_other_tabs(&ctx, idx),
+                TopBarAction::DuplicateTab(idx) => self.duplicate_tab(&ctx, idx),
+                TopBarAction::ReconnectTab(idx) if idx < self.tabs.len() => {
+                    self.active_tab = idx;
+                    self.local_error = None;
+                    if let Err(err) = self.tabs[idx].session.reconnect_now() {
+                        self.local_error = Some(err);
+                    } else {
+                        self.focus_terminal_next = true;
+                    }
+                }
+                TopBarAction::ReconnectTab(_) => {}
+                TopBarAction::ClearTab(idx) if idx < self.tabs.len() => {
+                    let tab = &self.tabs[idx];
+                    tab.terminal.clear_buffer(&tab.session);
+                    self.show_toast(&ctx, "已清空缓冲");
+                }
+                TopBarAction::ClearTab(_) => {}
                 TopBarAction::NewTab => self.add_new_tab(&ctx),
                 TopBarAction::ToggleCmdPanel => {
                     self.cmd_panel.open = !self.cmd_panel.open;
@@ -341,7 +458,7 @@ impl eframe::App for TaktApp {
                     match save_config(Path::new(CONFIG_FILE_NAME), &self.config) {
                         Ok(()) => {
                             self.local_error = None;
-                            self.show_toast(&ctx, "Saved");
+                            self.show_toast(&ctx, "已保存");
                         }
                         Err(err) => self.local_error = Some(err),
                     }
@@ -352,24 +469,31 @@ impl eframe::App for TaktApp {
         let active = &self.tabs[self.active_tab];
         let snapshot = active.session.snapshot();
         let has_target = active.host.is_some();
+        let term_size = active.terminal.size();
+        let zoom_pct = active.terminal.zoom_pct();
+        let is_logging = active.session.is_logging();
         let lua_state = active.lua_run.as_ref().and_then(|r| r.ui_state());
         let pending_confirm = active
             .lua_run
             .as_ref()
             .and_then(|r| r.pending_confirm_message());
+        let effective_err = self.local_error.as_deref().or(active.last_error.as_deref());
         let toast_str = self.toast.as_ref().map(|(m, _)| m.as_str());
 
         match show_status_bar(
             ui,
             &snapshot,
             has_target,
+            term_size,
+            zoom_pct,
+            is_logging,
             self.zen_mode,
             self.cmd_panel.broadcast,
             self.firmware_lock.info(),
             lua_state.as_ref(),
             pending_confirm.as_deref(),
             self.hover_preview.as_deref(),
-            self.local_error.as_deref(),
+            effective_err,
             toast_str,
         ) {
             StatusBarAction::None => {}
@@ -401,6 +525,24 @@ impl eframe::App for TaktApp {
                 if let Some(lua) = &self.tabs[self.active_tab].lua_run {
                     lua.answer_confirm(false);
                 }
+            }
+            StatusBarAction::ToggleLogging => {
+                let tab = &self.tabs[self.active_tab];
+                match tab.session.toggle_logging(tab.host.as_deref()) {
+                    Ok(Some(path)) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("session.log");
+                        self.show_toast(&ctx, format!("开始录制: {name}"));
+                    }
+                    Ok(None) => self.show_toast(&ctx, "已停止录制"),
+                    Err(err) => self.local_error = Some(err),
+                }
+            }
+            StatusBarAction::ResetZoom => {
+                self.tabs[self.active_tab].terminal.reset_zoom();
+                self.focus_terminal_next = true;
             }
         }
 
@@ -441,7 +583,12 @@ impl eframe::App for TaktApp {
                 CmdPanelAction::TogglePin(idx) => {
                     if let Some(item) = self.commands.get_mut(idx) {
                         item.pinned = !item.pinned;
-                        self.persist_commands(&ctx, "Saved");
+                        if let Some(draft) = self.cmd_panel.editor.as_mut()
+                            && draft.edit_idx == Some(idx)
+                        {
+                            draft.pinned = item.pinned;
+                        }
+                        self.persist_commands(&ctx, "已保存");
                     }
                 }
                 CmdPanelAction::Upsert(edit_idx, item) => {
@@ -449,12 +596,12 @@ impl eframe::App for TaktApp {
                         Some(idx) if idx < self.commands.len() => self.commands[idx] = item,
                         _ => self.commands.push(item),
                     }
-                    self.persist_commands(&ctx, "Saved");
+                    self.persist_commands(&ctx, "已保存");
                 }
                 CmdPanelAction::Delete(idx) => {
                     if idx < self.commands.len() {
                         self.commands.remove(idx);
-                        self.persist_commands(&ctx, "Deleted");
+                        self.persist_commands(&ctx, "已删除");
                     }
                 }
                 CmdPanelAction::ReturnFocusToTerminal => self.focus_terminal_next = true,
@@ -468,19 +615,76 @@ impl eframe::App for TaktApp {
             ctx.request_repaint();
         }
 
+        let mut quick_connect_target: Option<String> = None;
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG_CANVAS))
             .show(ui, |ui| {
+                if self.tabs[self.active_tab].is_idle() {
+                    quick_connect_target = show_idle_quick_connect(ui, &self.history);
+                    return;
+                }
                 let focus_now = self.focus_terminal_next;
                 self.focus_terminal_next = false;
                 let tab = &mut self.tabs[self.active_tab];
                 let outcome = tab.terminal.show(ui, &tab.session, focus_now);
                 if outcome.copied {
-                    self.show_toast(&ctx, "Copied");
+                    self.show_toast(&ctx, "已复制");
                 }
                 if let Some(err) = outcome.error {
                     self.local_error = Some(err);
                 }
             });
+        if let Some(target) = quick_connect_target {
+            self.connect_target(&ctx, &target);
+        }
     }
+}
+
+fn show_idle_quick_connect(ui: &mut egui::Ui, history: &[String]) -> Option<String> {
+    let mut picked = None;
+    let muted = Color32::from_rgb(0x6E, 0x76, 0x81);
+    let primary = Color32::from_rgb(0xC9, 0xD1, 0xD9);
+    let border = Color32::from_rgb(0x28, 0x2E, 0x38);
+
+    let top_pad = ((ui.available_height() - 120.0) * 0.42).max(24.0);
+    ui.vertical_centered(|ui| {
+        ui.add_space(top_pad);
+        ui.allocate_ui(Vec2::new(480.0, 180.0), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 12.0;
+                ui.label(RichText::new("Takt").color(primary).size(20.0).strong());
+
+                if !history.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for entry in history.iter().take(6) {
+                            let btn = Button::new(
+                                RichText::new(entry).color(primary).monospace().size(12.0),
+                            )
+                            .fill(BG_BAR)
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(0.0, 26.0));
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                picked = Some(entry.clone());
+                            }
+                        }
+                    });
+                }
+
+                ui.label(
+                    RichText::new(
+                        "Ctrl+Shift+L 地址栏  ·  Ctrl+Shift+F 搜索  ·  Ctrl+K 命令  ·  Ctrl+T 新标签  ·  F11 极简模式",
+                    )
+                    .color(muted)
+                    .size(11.5),
+                );
+            });
+        });
+    });
+    picked
 }

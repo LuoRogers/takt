@@ -18,6 +18,7 @@ pub struct TabSession {
     pub last_notice_seq: u64,
     pub last_connected_epoch: u64,
     pub lua_run: Option<LuaRunHandle>,
+    pub last_error: Option<String>,
 }
 
 impl TabSession {
@@ -25,21 +26,28 @@ impl TabSession {
         runtime: &tokio::runtime::Handle,
         ctx: egui::Context,
         transfer_cfg: TransferConfig,
+        cols: u16,
+        rows: u16,
     ) -> Self {
+        let cols = cols.max(2);
+        let rows = rows.max(2);
         Self {
-            session: SshSessionHandle::spawn(
-                runtime,
-                ctx,
-                INITIAL_COLS,
-                INITIAL_ROWS,
-                transfer_cfg,
-            ),
-            terminal: TerminalView::new(INITIAL_COLS, INITIAL_ROWS),
+            session: SshSessionHandle::spawn(runtime, ctx, cols, rows, transfer_cfg),
+            terminal: TerminalView::new(cols, rows),
             host: None,
             last_notice_seq: 0,
             last_connected_epoch: 0,
             lua_run: None,
+            last_error: None,
         }
+    }
+
+    pub fn new_default(
+        runtime: &tokio::runtime::Handle,
+        ctx: egui::Context,
+        transfer_cfg: TransferConfig,
+    ) -> Self {
+        Self::new(runtime, ctx, transfer_cfg, INITIAL_COLS, INITIAL_ROWS)
     }
 
     pub fn is_idle(&self) -> bool {
@@ -49,7 +57,7 @@ impl TabSession {
     pub fn label(&self, ip_prefix: &str) -> String {
         match &self.host {
             Some(host) => format_tab_label(host, ip_prefix),
-            None => "New".to_string(),
+            None => "新标签".to_string(),
         }
     }
 
@@ -60,8 +68,12 @@ impl TabSession {
         script_path: PathBuf,
         config: &AppConfig,
     ) {
+        self.last_error = None;
         if let Some(prev) = self.lua_run.take() {
             prev.stop();
+            if let Err(err) = self.session.cancel_transfer() {
+                eprintln!("cancel_transfer while replacing Lua failed: {err}");
+            }
         }
         let handle = LuaRunHandle::spawn(
             runtime,
@@ -107,7 +119,8 @@ pub fn poll_all_tabs(
         if snap.state == SessionState::Connected && snap.connected_epoch > tab.last_connected_epoch
         {
             tab.last_connected_epoch = snap.connected_epoch;
-            if !login_script.is_empty() {
+            tab.last_error = None;
+            if !login_script.is_empty() && tab.lua_run.is_none() {
                 tab.launch_lua(runtime, ctx, PathBuf::from(login_script), config);
             }
         }
@@ -127,10 +140,18 @@ pub fn poll_all_tabs(
             }
             if let Some(finished) = lua.take_finished() {
                 tab.lua_run = None;
-                if idx == active_tab {
-                    match finished {
-                        Ok(msg) => result.toast = Some(msg),
-                        Err(err) => result.error = Some(err),
+                match finished {
+                    Ok(msg) => {
+                        tab.last_error = None;
+                        if idx == active_tab {
+                            result.toast = Some(msg);
+                        }
+                    }
+                    Err(err) => {
+                        tab.last_error = Some(err.clone());
+                        if idx == active_tab {
+                            result.error = Some(err);
+                        }
                     }
                 }
             }
@@ -156,8 +177,18 @@ pub fn dispatch_command(
     config: &AppConfig,
 ) -> DispatchResult {
     match &item.action {
-        Action::Send { text, enter } => {
-            let mut payload = text.as_bytes().to_vec();
+        Action::Send {
+            text,
+            enter,
+            rz_files,
+        } => {
+            for path in rz_files {
+                if !path.is_file() {
+                    return DispatchResult::Error(format!("绑定文件不存在: {}", path.display()));
+                }
+            }
+            let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+            let mut payload = normalized.into_bytes();
             if *enter {
                 payload.push(b'\r');
             }
@@ -166,6 +197,14 @@ pub fn dispatch_command(
                 let mut first_err: Option<String> = None;
                 for tab in tabs.iter() {
                     if matches!(tab.session.snapshot().state, SessionState::Connected) {
+                        if !rz_files.is_empty()
+                            && let Err(err) = tab.session.queue_zmodem_files(rz_files.clone())
+                        {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            continue;
+                        }
                         match tab.session.send_bytes(payload.clone()) {
                             Ok(()) => sent += 1,
                             Err(err) if first_err.is_none() => first_err = Some(err),
@@ -176,11 +215,18 @@ pub fn dispatch_command(
                 if let Some(err) = first_err {
                     DispatchResult::Error(err)
                 } else if sent == 0 {
-                    DispatchResult::Toast("No connected sessions".to_string())
+                    DispatchResult::Toast("当前无已连接会话".to_string())
                 } else {
-                    DispatchResult::Toast(format!("Broadcast ({sent})"))
+                    DispatchResult::Toast(format!("已群发 ({sent})"))
                 }
             } else {
+                if !rz_files.is_empty()
+                    && let Err(err) = tabs[active_tab]
+                        .session
+                        .queue_zmodem_files(rz_files.clone())
+                {
+                    return DispatchResult::Error(err);
+                }
                 match tabs[active_tab].session.send_bytes(payload) {
                     Ok(()) => DispatchResult::Ok,
                     Err(err) => DispatchResult::Error(err),
@@ -197,9 +243,9 @@ pub fn dispatch_command(
                     }
                 }
                 if launched == 0 {
-                    DispatchResult::Toast("No connected sessions".to_string())
+                    DispatchResult::Toast("当前无已连接会话".to_string())
                 } else {
-                    DispatchResult::Toast(format!("Broadcast Lua ({launched})"))
+                    DispatchResult::Toast(format!("已群发脚本 ({launched})"))
                 }
             } else {
                 tabs[active_tab].launch_lua(runtime, ctx, script.clone(), config);

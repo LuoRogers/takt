@@ -89,6 +89,7 @@ enum PickerTarget {
     DownloadDir,
     BatchFirmware,
     LoginScript,
+    IdentityFile,
 }
 
 pub struct ConfigDraft {
@@ -96,6 +97,7 @@ pub struct ConfigDraft {
     pub port_text: String,
     pub username: String,
     pub password: String,
+    pub identity_file: String,
     pub show_password: bool,
     pub auto_reconnect: bool,
     pub interval_text: String,
@@ -114,6 +116,7 @@ impl ConfigDraft {
             port_text: cfg.connection.default_port.to_string(),
             username: cfg.connection.username.clone(),
             password: cfg.connection.password.clone(),
+            identity_file: cfg.connection.identity_file.clone(),
             show_password: false,
             auto_reconnect: cfg.connection.auto_reconnect,
             interval_text: cfg.connection.reconnect_interval_secs.to_string(),
@@ -137,6 +140,7 @@ impl ConfigDraft {
                     PickerTarget::DownloadDir => self.sz_download_dir = text,
                     PickerTarget::BatchFirmware => self.batch_firmware = text,
                     PickerTarget::LoginScript => self.login_script = text,
+                    PickerTarget::IdentityFile => self.identity_file = text,
                 }
                 self.picker_rx = None;
             }
@@ -146,6 +150,9 @@ impl ConfigDraft {
     }
 
     fn spawn_dir_picker(&mut self, ctx: egui::Context) {
+        if self.picker_rx.is_some() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.picker_rx = Some((PickerTarget::DownloadDir, rx));
         std::thread::spawn(move || {
@@ -157,6 +164,9 @@ impl ConfigDraft {
     }
 
     fn spawn_file_picker(&mut self, target: PickerTarget, ctx: egui::Context) {
+        if self.picker_rx.is_some() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.picker_rx = Some((target, rx));
         std::thread::spawn(move || {
@@ -172,12 +182,15 @@ impl ConfigDraft {
             .port_text
             .trim()
             .parse::<u16>()
-            .map_err(|_| "Invalid port (1–65535)".to_string())?;
+            .map_err(|_| "端口无效 (1–65535)".to_string())?;
+        if default_port == 0 {
+            return Err("端口无效 (1–65535)".to_string());
+        }
         let reconnect_interval_secs = self
             .interval_text
             .trim()
             .parse::<u64>()
-            .map_err(|_| "Invalid retry interval".to_string())?
+            .map_err(|_| "重连间隔无效".to_string())?
             .max(1);
         let sz_dir = self.sz_download_dir.trim();
         let sz_download_dir = if sz_dir.is_empty() {
@@ -192,6 +205,7 @@ impl ConfigDraft {
                 default_port,
                 username: self.username.trim().to_string(),
                 password: self.password.clone(),
+                identity_file: self.identity_file.trim().to_string(),
                 auto_reconnect: self.auto_reconnect,
                 reconnect_interval_secs,
                 login_script: self.login_script.trim().to_string(),
@@ -213,7 +227,7 @@ pub fn show_settings_popover(
 ) -> Option<AppConfig> {
     draft.poll_picker();
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         *open = false;
         return None;
     }
@@ -241,18 +255,26 @@ pub fn show_settings_popover(
                     ui.set_width(POPOVER_WIDTH);
                     ui.spacing_mut().item_spacing.y = 8.0;
 
-                    section_header(ui, "CONNECTION");
-                    text_row(ui, "IP Prefix", &mut draft.ip_prefix, "192.168.10.");
+                    section_header(ui, "连接配置");
+                    text_row(ui, "网段前缀", &mut draft.ip_prefix, "192.168.10.");
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        compact_field(ui, "Port", &mut draft.port_text, 64.0);
-                        compact_field(ui, "Retry (s)", &mut draft.interval_text, 54.0);
+                        compact_field(ui, "默认端口", &mut draft.port_text, 64.0);
+                        compact_field(ui, "重连(秒)", &mut draft.interval_text, 54.0);
                     });
-                    text_row(ui, "Username", &mut draft.username, "root");
+                    text_row(ui, "用户名", &mut draft.username, "root");
                     password_row(ui, &mut draft.password, &mut draft.show_password);
                     if path_row(
                         ui,
-                        "Login Lua",
+                        "SSH 私钥",
+                        &mut draft.identity_file,
+                        "可选私钥路径 (id_ed25519)",
+                    ) {
+                        draft.spawn_file_picker(PickerTarget::IdentityFile, ctx.clone());
+                    }
+                    if path_row(
+                        ui,
+                        "登录脚本",
                         &mut draft.login_script,
                         "scripts/login_sudo.lua",
                     ) {
@@ -261,32 +283,28 @@ pub fn show_settings_popover(
                     toggle_checkbox(
                         ui,
                         &mut draft.auto_reconnect,
-                        "Auto reconnect on drop",
+                        "断线后自动重连",
                         COLOR_ONLINE,
                     );
 
                     ui.add_space(4.0);
-                    section_header(ui, "ZMODEM TRANSFER");
+                    section_header(ui, "ZMODEM 传输");
                     if path_row(
                         ui,
-                        "sz Dir",
+                        "下载目录",
                         &mut draft.sz_download_dir,
                         "workspace/downloads",
                     ) {
                         draft.spawn_dir_picker(ctx.clone());
                     }
-                    if path_row(
-                        ui,
-                        "Firmware",
-                        &mut draft.batch_firmware,
-                        "Select firmware file...",
-                    ) {
+                    if path_row(ui, "批次固件", &mut draft.batch_firmware, "选择固件文件...")
+                    {
                         draft.spawn_file_picker(PickerTarget::BatchFirmware, ctx.clone());
                     }
                     toggle_checkbox(
                         ui,
                         &mut draft.batch_lock_enabled,
-                        "Batch lock (direct rz upload)",
+                        "批次锁包（rz 静默直传）",
                         COLOR_CYAN,
                     );
 
@@ -298,7 +316,7 @@ pub fn show_settings_popover(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let save_btn = Button::new(
-                            RichText::new("Save")
+                            RichText::new("保存")
                                 .color(TEXT_PRIMARY)
                                 .size(12.0)
                                 .strong(),
@@ -323,7 +341,7 @@ pub fn show_settings_popover(
                         }
 
                         let cancel_btn =
-                            Button::new(RichText::new("Cancel").color(TEXT_MUTED).size(12.0))
+                            Button::new(RichText::new("取消").color(TEXT_MUTED).size(12.0))
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::NONE)
                                 .min_size(Vec2::new(56.0, 26.0));
@@ -395,10 +413,10 @@ fn password_row(ui: &mut egui::Ui, value: &mut String, show: &mut bool) {
     ui.horizontal(|ui| {
         ui.add_sized(
             Vec2::new(72.0, 24.0),
-            egui::Label::new(RichText::new("Password").color(TEXT_MUTED).size(12.0)),
+            egui::Label::new(RichText::new("密码").color(TEXT_MUTED).size(12.0)),
         );
-        input_box(ui, 186.0, value, "SSH password", !*show);
-        let toggle_lbl = if *show { "Hide" } else { "Show" };
+        input_box(ui, 186.0, value, "SSH 密码", !*show);
+        let toggle_lbl = if *show { "隐藏" } else { "显示" };
         let btn = Button::new(RichText::new(toggle_lbl).color(TEXT_MUTED).size(11.5))
             .fill(BG_HOVER)
             .stroke(Stroke::NONE)
@@ -429,7 +447,7 @@ fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> b
             .min_size(Vec2::new(30.0, 24.0));
         if ui
             .add(btn)
-            .on_hover_text("Browse...")
+            .on_hover_text("浏览...")
             .on_hover_cursor(CursorIcon::PointingHand)
             .clicked()
         {

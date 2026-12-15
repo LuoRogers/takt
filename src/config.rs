@@ -13,6 +13,7 @@ ip_prefix = "192.168.10."
 default_port = 22
 username = "root"
 password = ""
+identity_file = ""
 auto_reconnect = true
 reconnect_interval_secs = 3
 login_script = ""
@@ -71,6 +72,8 @@ pub struct ConnectionConfig {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    #[serde(default)]
+    pub identity_file: String,
     #[serde(default = "default_auto_reconnect")]
     pub auto_reconnect: bool,
     #[serde(default = "default_reconnect_interval_secs")]
@@ -106,6 +109,7 @@ impl Default for ConnectionConfig {
             default_port: default_port(),
             username: default_username(),
             password: String::new(),
+            identity_file: String::new(),
             auto_reconnect: default_auto_reconnect(),
             reconnect_interval_secs: default_reconnect_interval_secs(),
             login_script: String::new(),
@@ -175,6 +179,9 @@ pub fn resolve_target(
     let (host_part, port) = match host_and_port.rsplit_once(':') {
         Some((h, p)) => {
             let parsed_port = p.parse::<u16>().map_err(|_| format!("invalid port: {p}"))?;
+            if parsed_port == 0 {
+                return Err("port must be 1..=65535".to_string());
+            }
             (h.trim(), parsed_port)
         }
         None => (host_and_port, default_port),

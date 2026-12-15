@@ -99,6 +99,9 @@ fn configure_theme(ctx: &egui::Context) {
     visuals.window_stroke = Stroke::NONE;
 
     ctx.set_visuals(visuals);
+    ctx.all_styles_mut(|style| {
+        style.interaction.selectable_labels = false;
+    });
 }
 
 fn configure_fonts(ctx: &egui::Context) {

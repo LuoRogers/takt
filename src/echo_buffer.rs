@@ -1,3 +1,6 @@
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -59,7 +62,7 @@ pub struct EchoMatch {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub enum AnsiStripState {
+enum EscPhase {
     #[default]
     Normal,
     Esc,
@@ -68,11 +71,19 @@ pub enum AnsiStripState {
     OscEsc,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AnsiStripState {
+    phase: EscPhase,
+    utf8_pending: [u8; 4],
+    utf8_len: usize,
+}
+
 struct EchoInner {
     text: String,
     base_offset: usize,
     cursor: usize,
     strip_state: AnsiStripState,
+    log_writer: Option<BufWriter<File>>,
 }
 
 pub struct EchoBuffer {
@@ -93,7 +104,8 @@ impl EchoBuffer {
                 text: String::new(),
                 base_offset: 0,
                 cursor: 0,
-                strip_state: AnsiStripState::Normal,
+                strip_state: AnsiStripState::default(),
+                log_writer: None,
             }),
             notify: Notify::new(),
         }
@@ -105,10 +117,19 @@ impl EchoBuffer {
         }
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut state = inner.strip_state;
+            let mut state = std::mem::take(&mut inner.strip_state);
             let mut cleaned = String::with_capacity(bytes.len());
             strip_ansi_into(bytes, &mut state, &mut cleaned);
             inner.strip_state = state;
+            if let Some(writer) = inner.log_writer.as_mut()
+                && !cleaned.is_empty()
+                && let Err(err) = writer
+                    .write_all(cleaned.as_bytes())
+                    .and_then(|()| writer.flush())
+            {
+                eprintln!("session log write error: {err}");
+                inner.log_writer = None;
+            }
             inner.text.push_str(&cleaned);
 
             if inner.text.len() > MAX_ECHO_BYTES {
@@ -130,6 +151,36 @@ impl EchoBuffer {
     pub fn mark(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.cursor = inner.base_offset.saturating_add(inner.text.len());
+    }
+
+    pub fn set_log_file(&self, path: Option<PathBuf>) -> Result<(), String> {
+        let new_writer = match path {
+            Some(p) => {
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)
+                        .map_err(|err| format!("create log dir failed: {err}"))?;
+                }
+                let file =
+                    File::create(&p).map_err(|err| format!("create log file failed: {err}"))?;
+                Some(BufWriter::new(file))
+            }
+            None => None,
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut old) = inner.log_writer.take()
+            && let Err(err) = old.flush()
+        {
+            eprintln!("session log flush error: {err}");
+        }
+        inner.log_writer = new_writer;
+        Ok(())
+    }
+
+    pub fn is_logging(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.log_writer.is_some()
     }
 
     pub async fn wait_for(
@@ -185,44 +236,74 @@ impl EchoBuffer {
 }
 
 pub fn strip_ansi_into(bytes: &[u8], state: &mut AnsiStripState, out: &mut String) {
-    let mut utf8_chunk: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut raw: Vec<u8> = Vec::with_capacity(state.utf8_len + bytes.len());
+    raw.extend_from_slice(&state.utf8_pending[..state.utf8_len]);
+    state.utf8_len = 0;
 
     for &b in bytes {
-        match *state {
-            AnsiStripState::Normal => match b {
-                0x1B => *state = AnsiStripState::Esc,
+        match state.phase {
+            EscPhase::Normal => match b {
+                0x1B => state.phase = EscPhase::Esc,
                 b'\r' | 0x07 | 0x08 => {}
                 0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1A | 0x1C..=0x1F => {}
-                _ => utf8_chunk.push(b),
+                _ => raw.push(b),
             },
-            AnsiStripState::Esc => match b {
-                b'[' => *state = AnsiStripState::Csi,
-                b']' => *state = AnsiStripState::Osc,
+            EscPhase::Esc => match b {
+                b'[' => state.phase = EscPhase::Csi,
+                b']' => state.phase = EscPhase::Osc,
                 b'(' | b')' | b'*' | b'+' => {}
-                _ => *state = AnsiStripState::Normal,
+                _ => state.phase = EscPhase::Normal,
             },
-            AnsiStripState::Csi => {
+            EscPhase::Csi => {
                 if (0x40..=0x7E).contains(&b) {
-                    *state = AnsiStripState::Normal;
+                    state.phase = EscPhase::Normal;
                 }
             }
-            AnsiStripState::Osc => match b {
-                0x07 => *state = AnsiStripState::Normal,
-                0x1B => *state = AnsiStripState::OscEsc,
+            EscPhase::Osc => match b {
+                0x07 => state.phase = EscPhase::Normal,
+                0x1B => state.phase = EscPhase::OscEsc,
                 _ => {}
             },
-            AnsiStripState::OscEsc => {
-                *state = if b == b'\\' {
-                    AnsiStripState::Normal
+            EscPhase::OscEsc => {
+                state.phase = if b == b'\\' {
+                    EscPhase::Normal
                 } else {
-                    AnsiStripState::Osc
+                    EscPhase::Osc
                 };
             }
         }
     }
 
-    if !utf8_chunk.is_empty() {
-        out.push_str(&String::from_utf8_lossy(&utf8_chunk));
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        match std::str::from_utf8(&raw[pos..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    // SAFETY: `from_utf8` guarantees `&raw[pos..pos + valid_len]` is valid UTF-8.
+                    let valid = std::str::from_utf8(&raw[pos..pos + valid_len]).unwrap_or("");
+                    out.push_str(valid);
+                    pos += valid_len;
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        pos += bad_len;
+                    }
+                    None => {
+                        let rem = raw.len() - pos;
+                        let copy_len = rem.min(state.utf8_pending.len());
+                        state.utf8_pending[..copy_len].copy_from_slice(&raw[pos..pos + copy_len]);
+                        state.utf8_len = copy_len;
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -237,7 +318,7 @@ mod tests {
 
     #[test]
     fn strips_csi_osc_and_split_escape_sequences() {
-        let mut st = AnsiStripState::Normal;
+        let mut st = AnsiStripState::default();
         let mut out = String::new();
         strip_ansi_into(
             b"\x1b[32mroot@ecu\x1b[0m:~# \x1b]0;title\x07",
@@ -247,6 +328,18 @@ mod tests {
         strip_ansi_into(b"hello \x1b[1;", &mut st, &mut out);
         strip_ansi_into(b"31mworld\x1b[0m\r\n", &mut st, &mut out);
         assert_eq!(out, "root@ecu:~# hello world\n");
+    }
+
+    #[test]
+    fn preserves_multibyte_utf8_split_across_packets() {
+        let mut st = AnsiStripState::default();
+        let mut out = String::new();
+        let bytes = "车辆诊断OK".as_bytes();
+        // Split right inside the 3-byte UTF-8 character '车' and '诊'
+        strip_ansi_into(&bytes[..2], &mut st, &mut out);
+        strip_ansi_into(&bytes[2..7], &mut st, &mut out);
+        strip_ansi_into(&bytes[7..], &mut st, &mut out);
+        assert_eq!(out, "车辆诊断OK");
     }
 
     #[tokio::test]
