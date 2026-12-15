@@ -143,16 +143,66 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), String> {
     fs::write(path, serialized).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
-pub fn is_short_code_input(input: &str) -> bool {
+fn count_ipv4_prefix_octets(ip_prefix: &str) -> usize {
+    let trimmed = ip_prefix.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() > 3
+        || !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
+    {
+        return 0;
+    }
+    parts.len()
+}
+
+fn is_valid_partial_ipv4_suffix(host_part: &str, max_octets: usize) -> bool {
+    if max_octets == 0 || host_part.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = host_part.split('.').collect();
+    parts.len() <= max_octets
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
+}
+
+pub fn is_short_code_input(input: &str, ip_prefix: &str) -> bool {
+    let prefix_octets = count_ipv4_prefix_octets(ip_prefix);
+    if prefix_octets == 0 {
+        return false;
+    }
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.contains('@') || trimmed.contains('.') {
+    if trimmed.contains('@') {
         return false;
     }
     let host_part = trimmed.split(':').next().unwrap_or("");
-    !host_part.is_empty() && host_part.bytes().all(|b| b.is_ascii_digit())
+    if host_part.is_empty() {
+        return false;
+    }
+    let max_octets = 4 - prefix_octets;
+    let parts: Vec<&str> = host_part.split('.').collect();
+    if parts.len() > max_octets {
+        return false;
+    }
+    parts
+        .iter()
+        .all(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.len() <= 3)
+}
+
+pub fn short_code_hint(ip_prefix: &str) -> &'static str {
+    match count_ipv4_prefix_octets(ip_prefix) {
+        1 => "1.2.25",
+        2 => "12.25",
+        3 => "25",
+        _ => "主机:端口",
+    }
 }
 
 pub fn resolve_target(
@@ -191,8 +241,9 @@ pub fn resolve_target(
         return Err("target host is empty".to_string());
     }
 
-    let is_digits_only = host_part.bytes().all(|b| b.is_ascii_digit());
-    let host = if is_digits_only && !ip_prefix.trim().is_empty() {
+    let prefix_octets = count_ipv4_prefix_octets(ip_prefix);
+    let max_suffix_octets = 4usize.saturating_sub(prefix_octets);
+    let host = if prefix_octets > 0 && is_valid_partial_ipv4_suffix(host_part, max_suffix_octets) {
         let prefix = ip_prefix.trim();
         if prefix.ends_with('.') {
             format!("{prefix}{host_part}")
@@ -322,12 +373,48 @@ password = "pw"
 
     #[test]
     fn detects_short_code_input() {
-        assert!(is_short_code_input(""));
-        assert!(is_short_code_input("25"));
-        assert!(is_short_code_input("25:2222"));
-        assert!(!is_short_code_input("10.0.0.1"));
-        assert!(!is_short_code_input("root@10.0.0.1"));
-        assert!(!is_short_code_input("localhost"));
+        assert!(is_short_code_input("", "192.168.10."));
+        assert!(is_short_code_input("25", "192.168.10."));
+        assert!(is_short_code_input("25:2222", "192.168.10."));
+        assert!(!is_short_code_input("10.0.0.1", "192.168.10."));
+        assert!(!is_short_code_input("root@10.0.0.1", "192.168.10."));
+        assert!(!is_short_code_input("localhost", "192.168.10."));
+
+        // 2-octet prefix (e.g. 172.31.) supports 1..=2 suffix octets (e.g. 12.25)
+        assert!(is_short_code_input("12", "172.31."));
+        assert!(is_short_code_input("12.", "172.31."));
+        assert!(is_short_code_input("12.25", "172.31."));
+        assert!(is_short_code_input("12.25:2222", "172.31."));
+        assert!(!is_short_code_input("192.168.1.25", "172.31."));
+
+        // 1-octet prefix (e.g. 10.) supports 1..=3 suffix octets
+        assert!(is_short_code_input("1.2.25", "10."));
+        assert!(!is_short_code_input("192.168.1.25", "10."));
+
+        assert_eq!(
+            resolve_target("12.25", "172.31.", 22),
+            Ok(ResolvedTarget {
+                host: "172.31.12.25".to_string(),
+                port: 22,
+                username: None,
+            })
+        );
+        assert_eq!(
+            resolve_target("root@12.25:2222", "172.31", 22),
+            Ok(ResolvedTarget {
+                host: "172.31.12.25".to_string(),
+                port: 2222,
+                username: Some("root".to_string()),
+            })
+        );
+        assert_eq!(
+            resolve_target("1.2.25", "10.", 22),
+            Ok(ResolvedTarget {
+                host: "10.1.2.25".to_string(),
+                port: 22,
+                username: None,
+            })
+        );
     }
 
     #[test]

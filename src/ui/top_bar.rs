@@ -3,7 +3,7 @@ use eframe::egui::{
     Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
-use crate::config::{AppConfig, is_short_code_input};
+use crate::config::{AppConfig, is_short_code_input, short_code_hint};
 use crate::ssh_session::SessionState;
 pub use crate::ui::settings_popover::ConfigDraft;
 use crate::ui::settings_popover::show_settings_popover;
@@ -81,8 +81,7 @@ pub fn show_top_bar(
                 );
                 ui.add_space(2.0);
 
-                let show_prefix =
-                    !config.connection.ip_prefix.is_empty() && is_short_code_input(target_input);
+                let show_prefix = is_short_code_input(target_input, &config.connection.ip_prefix);
 
                 let input_frame = Frame::NONE
                     .fill(BG_CANVAS)
@@ -115,10 +114,14 @@ pub fn show_top_bar(
                             .frame(Frame::NONE)
                             .desired_width(if show_prefix { 76.0 } else { 156.0 })
                             .hint_text(
-                                RichText::new(if show_prefix { "25" } else { "主机:端口" })
-                                    .color(COLOR_IDLE)
-                                    .monospace()
-                                    .size(12.0),
+                                RichText::new(if show_prefix {
+                                    short_code_hint(&config.connection.ip_prefix)
+                                } else {
+                                    "主机:端口"
+                                })
+                                .color(COLOR_IDLE)
+                                .monospace()
+                                .size(12.0),
                             )
                             .font(egui::FontId::monospace(12.5))
                             .text_color(TEXT_PRIMARY);

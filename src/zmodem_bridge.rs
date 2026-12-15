@@ -138,6 +138,14 @@ pub(crate) async fn run_zmodem_receive(
             }
             Action::Event(Event::SessionCompleted) => {
                 drop(current_file.take());
+                while let Action::WriteWire(bytes) = receiver.poll() {
+                    let len = bytes.len();
+                    let owned = bytes.to_vec();
+                    if let Err(err) = conn.channel.data(owned.as_slice()).await {
+                        return TransferOutcome::Failed(format!("SSH write failed: {err}"));
+                    }
+                    receiver.wire_written(len);
+                }
                 let msg = if last_saved_name.is_empty() {
                     "Download complete".to_string()
                 } else {
@@ -316,6 +324,14 @@ pub(crate) async fn run_zmodem_send(
                 }
             }
             Action::Event(Event::SessionCompleted) => {
+                while let Action::WriteWire(bytes) = sender.poll() {
+                    let len = bytes.len();
+                    let owned = bytes.to_vec();
+                    if let Err(err) = conn.channel.data(owned.as_slice()).await {
+                        return TransferOutcome::Failed(format!("SSH write failed: {err}"));
+                    }
+                    sender.wire_written(len);
+                }
                 let msg = if files.len() > 1 {
                     format!("Uploaded {} files", files.len())
                 } else {
