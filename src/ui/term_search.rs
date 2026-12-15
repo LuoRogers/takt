@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 
 use crate::ssh_session::{SshSessionHandle, lock_term};
+use crate::ui::icons::{icon_btn, paint_chevron_down, paint_chevron_up, paint_cross};
 use crate::ui::terminal::BG_CANVAS;
 use crate::ui::top_bar::{
     BG_HOVER, COLOR_CONNECTING, COLOR_ERROR, COLOR_IDLE, TEXT_MUTED, TEXT_PRIMARY,
@@ -294,21 +295,42 @@ pub fn show_search_overlay(
                             state.case_sensitive = !state.case_sensitive;
                             recompute_matches(session, state, true);
                         }
-                        if bar_btn(ui, "↑", TEXT_MUTED, Color32::TRANSPARENT, [20.0, 20.0])
-                            .on_hover_text("上一个匹配 (Shift+Enter)")
-                            .clicked()
+                        if icon_btn(
+                            ui,
+                            Vec2::splat(20.0),
+                            false,
+                            TEXT_MUTED,
+                            TEXT_PRIMARY,
+                            paint_chevron_up,
+                        )
+                        .on_hover_text("上一个匹配 (Shift+Enter)")
+                        .clicked()
                         {
                             step_match(session, state, false);
                         }
-                        if bar_btn(ui, "↓", TEXT_MUTED, Color32::TRANSPARENT, [20.0, 20.0])
-                            .on_hover_text("下一个匹配 (Enter)")
-                            .clicked()
+                        if icon_btn(
+                            ui,
+                            Vec2::splat(20.0),
+                            false,
+                            TEXT_MUTED,
+                            TEXT_PRIMARY,
+                            paint_chevron_down,
+                        )
+                        .on_hover_text("下一个匹配 (Enter)")
+                        .clicked()
                         {
                             step_match(session, state, true);
                         }
-                        if bar_btn(ui, "×", TEXT_MUTED, Color32::TRANSPARENT, [20.0, 20.0])
-                            .on_hover_text("关闭 (Esc)")
-                            .clicked()
+                        if icon_btn(
+                            ui,
+                            Vec2::splat(20.0),
+                            false,
+                            TEXT_MUTED,
+                            COLOR_ERROR,
+                            paint_cross,
+                        )
+                        .on_hover_text("关闭 (Esc)")
+                        .clicked()
                         {
                             state.close();
                             return_focus = true;

@@ -1,12 +1,16 @@
 use std::path::Path;
 
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
+    self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
 use crate::commands::{Action, CommandItem, collect_groups, duplicate_command, filter_commands};
 use crate::ui::cmd_editor::{CmdEditorDraft, EditorOutcome, show_inline_editor};
+use crate::ui::icons::{
+    icon_btn, paint_broadcast, paint_chevron_down, paint_chevron_up, paint_cross, paint_dots_h,
+    paint_plus, paint_search,
+};
 use crate::ui::terminal::BG_CANVAS;
 use crate::ui::top_bar::{
     BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
@@ -211,10 +215,14 @@ fn show_search_bar(
         .fill(BG_CANVAS)
         .stroke(Stroke::new(1.0, INPUT_BORDER))
         .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(9, 6))
+        .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let avail_w = (ui.available_width() - 42.0).max(90.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                paint_search(ui.painter(), icon_rect.center(), COLOR_IDLE);
+
+                let avail_w = (ui.available_width() - 44.0).max(70.0);
                 let edit = TextEdit::singleline(&mut state.search)
                     .frame(Frame::NONE)
                     .desired_width(avail_w)
@@ -254,13 +262,13 @@ fn show_search_bar(
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !state.search.is_empty() {
-                        if flat_btn(
+                        if icon_btn(
                             ui,
-                            "×",
+                            Vec2::splat(18.0),
+                            false,
                             TEXT_MUTED,
-                            Color32::TRANSPARENT,
-                            13.0,
-                            [18.0, 18.0],
+                            TEXT_PRIMARY,
+                            paint_cross,
                         )
                         .on_hover_text("清空")
                         .clicked()
@@ -273,7 +281,7 @@ fn show_search_bar(
                             RichText::new("Ctrl+K")
                                 .color(COLOR_IDLE)
                                 .monospace()
-                                .size(11.0),
+                                .size(10.5),
                         );
                     }
                 });
@@ -309,29 +317,31 @@ fn show_group_and_tools_row(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
-                let (bc_color, bc_fill) = if state.broadcast {
-                    (COLOR_CONNECTING, BG_HOVER)
-                } else {
-                    (TEXT_MUTED, Color32::TRANSPARENT)
-                };
                 let bc_tip = if state.broadcast {
                     "群发已开启（点击关闭）"
                 } else {
                     "群发至所有已连接标签"
                 };
-                if flat_btn(ui, "((•))", bc_color, bc_fill, 11.5, [28.0, 22.0])
-                    .on_hover_text(bc_tip)
-                    .clicked()
+                if icon_btn(
+                    ui,
+                    Vec2::new(24.0, 22.0),
+                    state.broadcast,
+                    TEXT_MUTED,
+                    COLOR_CONNECTING,
+                    paint_broadcast,
+                )
+                .on_hover_text(bc_tip)
+                .clicked()
                 {
                     state.broadcast = !state.broadcast;
                 }
-                if flat_btn(
+                if icon_btn(
                     ui,
-                    "+ 新建",
+                    Vec2::new(24.0, 22.0),
+                    state.editor.is_some(),
                     TEXT_MUTED,
-                    Color32::TRANSPARENT,
-                    11.5,
-                    [44.0, 22.0],
+                    COLOR_CYAN,
+                    paint_plus,
                 )
                 .on_hover_text("新建命令")
                 .clicked()
@@ -645,29 +655,47 @@ fn show_command_row(
     } else {
         Color32::from_rgb(0xC9, 0xD1, 0xD9)
     };
-    let tools_reserve = if row_hovered {
-        if allow_reorder { 58.0 } else { 26.0 }
+    let tools_w = if row_hovered {
+        if allow_reorder { 58.0 } else { 20.0 }
     } else if rz_count > 0 {
         26.0
     } else {
         0.0
     };
-    let name_w = (child_ui.available_width() - tools_reserve).max(40.0);
-    child_ui.add_sized(
-        Vec2::new(name_w, ROW_HEIGHT),
-        egui::Label::new(RichText::new(&item.name).color(name_color).size(12.5)).truncate(),
+    let name_left = child_ui.cursor().min.x;
+    let name_right =
+        (inner_rect.max.x - tools_w - if tools_w > 0.0 { 4.0 } else { 0.0 }).max(name_left + 20.0);
+    let name_rect = Rect::from_min_max(
+        Pos2::new(name_left, inner_rect.min.y),
+        Pos2::new(name_right, inner_rect.max.y),
     );
+    let mut name_ui = child_ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(name_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    name_ui
+        .add(egui::Label::new(RichText::new(&item.name).color(name_color).size(12.5)).truncate());
 
-    if row_hovered {
-        child_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 1.0;
-            if flat_btn(
-                ui,
-                "···",
+    if tools_w > 0.0 {
+        let tools_rect = Rect::from_min_max(
+            Pos2::new(inner_rect.max.x - tools_w, inner_rect.min.y),
+            inner_rect.max,
+        );
+        let mut tools_ui = child_ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(tools_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        tools_ui.spacing_mut().item_spacing.x = 2.0;
+        if row_hovered {
+            if icon_btn(
+                &mut tools_ui,
+                Vec2::new(18.0, 20.0),
+                false,
                 TEXT_MUTED,
-                Color32::TRANSPARENT,
-                12.0,
-                [20.0, 20.0],
+                TEXT_PRIMARY,
+                paint_dots_h,
             )
             .on_hover_text("编辑命令")
             .clicked()
@@ -675,26 +703,26 @@ fn show_command_row(
                 edit_clicked = true;
             }
             if allow_reorder {
-                if flat_btn(
-                    ui,
-                    "↓",
+                if icon_btn(
+                    &mut tools_ui,
+                    Vec2::new(18.0, 20.0),
+                    false,
                     TEXT_MUTED,
-                    Color32::TRANSPARENT,
-                    11.5,
-                    [16.0, 20.0],
+                    TEXT_PRIMARY,
+                    paint_chevron_down,
                 )
                 .on_hover_text("下移")
                 .clicked()
                 {
                     move_delta = 1;
                 }
-                if flat_btn(
-                    ui,
-                    "↑",
+                if icon_btn(
+                    &mut tools_ui,
+                    Vec2::new(18.0, 20.0),
+                    false,
                     TEXT_MUTED,
-                    Color32::TRANSPARENT,
-                    11.5,
-                    [16.0, 20.0],
+                    TEXT_PRIMARY,
+                    paint_chevron_up,
                 )
                 .on_hover_text("上移")
                 .clicked()
@@ -702,16 +730,14 @@ fn show_command_row(
                     move_delta = -1;
                 }
             }
-        });
-    } else if rz_count > 0 {
-        child_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
+        } else if rz_count > 0 {
+            tools_ui.label(
                 RichText::new(format!("↑{rz_count}"))
                     .color(COLOR_CYAN)
                     .monospace()
                     .size(11.0),
             );
-        });
+        }
     }
 
     if matches!(action, CmdPanelAction::None) {

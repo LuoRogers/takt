@@ -6,6 +6,7 @@ use eframe::egui::{
 use crate::config::FirmwareLockInfo;
 use crate::lua_runner::LuaUiState;
 use crate::ssh_session::{SessionSnapshot, SessionState};
+use crate::ui::icons::{icon_btn, paint_power, paint_record, paint_refresh, paint_stop_square};
 use crate::ui::top_bar::{
     BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
     TEXT_MUTED, TEXT_PRIMARY,
@@ -72,121 +73,85 @@ pub fn show_status_bar(
                 return;
             }
 
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            egui::Sides::new().shrink_left().spacing(12.0).show(
+                ui,
+                |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
 
-                let (dot_color, status_text, text_color) =
-                    format_status_left(snapshot, has_target, zen_mode, local_error);
+                        let (dot_color, status_text, text_color) =
+                            format_status_left(snapshot, has_target, zen_mode, local_error);
 
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(dot_rect.center(), 3.2, dot_color);
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.2, dot_color);
 
-                let font_size = if zen_mode { 11.5 } else { 12.0 };
-                ui.label(RichText::new(status_text).color(text_color).size(font_size));
-
-                if !zen_mode && broadcast {
-                    Frame::NONE
-                        .fill(BG_HOVER)
-                        .corner_radius(CornerRadius::same(3))
-                        .inner_margin(Margin::symmetric(6, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("群发中")
-                                    .color(COLOR_CONNECTING)
-                                    .size(11.0)
-                                    .strong(),
-                            );
-                        });
-                }
-
-                if !zen_mode {
-                    if let Some(preview) = hover_preview {
-                        ui.label(
-                            RichText::new(preview)
-                                .color(TEXT_MUTED)
-                                .monospace()
-                                .size(11.5),
+                        let font_size = if zen_mode { 11.5 } else { 12.0 };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(status_text).color(text_color).size(font_size),
+                            )
+                            .truncate(),
                         );
-                    } else if let Some(lock) = firmware_lock {
-                        show_locked_badge(ui, lock);
-                    }
-                }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                        if !zen_mode && broadcast {
+                            Frame::NONE
+                                .fill(BG_HOVER)
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("群发中")
+                                            .color(COLOR_CONNECTING)
+                                            .size(11.0)
+                                            .strong(),
+                                    );
+                                });
+                        }
 
-                    if zen_mode {
+                        if !zen_mode {
+                            if let Some(preview) = hover_preview {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(preview)
+                                            .color(TEXT_MUTED)
+                                            .monospace()
+                                            .size(11.5),
+                                    )
+                                    .truncate(),
+                                );
+                            } else if let Some(lock) = firmware_lock {
+                                show_locked_badge(ui, lock);
+                            }
+                        }
+                    });
+                },
+                |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let font_size = if zen_mode { 11.5 } else { 12.0 };
+
+                        if let Some(msg) = toast {
+                            ui.label(RichText::new(msg).color(COLOR_CYAN).size(font_size));
+                        }
+
+                        if zen_mode {
+                            ui.label(
+                                RichText::new("F11")
+                                    .color(ZEN_HINT_COLOR)
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            return;
+                        }
+
                         ui.label(
-                            RichText::new("F11")
-                                .color(ZEN_HINT_COLOR)
+                            RichText::new(format!("{}×{}", term_size.0, term_size.1))
+                                .color(COLOR_IDLE)
                                 .monospace()
                                 .size(11.0),
                         );
-                    } else {
-                        let show_reconnect = has_target
-                            && matches!(
-                                snapshot.state,
-                                SessionState::Disconnected
-                                    | SessionState::Reconnecting { .. }
-                                    | SessionState::Error(_)
-                            );
-                        let show_disconnect = matches!(
-                            snapshot.state,
-                            SessionState::Connected
-                                | SessionState::Connecting
-                                | SessionState::Reconnecting { .. }
-                        );
-
-                        if show_disconnect {
-                            let btn =
-                                Button::new(RichText::new("断开").color(TEXT_MUTED).size(11.5))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE);
-                            if ui
-                                .add(btn)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                action = StatusBarAction::Disconnect;
-                            }
-                        }
-                        if show_reconnect {
-                            let btn =
-                                Button::new(RichText::new("重连").color(TEXT_PRIMARY).size(11.5))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE);
-                            if ui
-                                .add(btn)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                action = StatusBarAction::Reconnect;
-                            }
-                        }
-
-                        let (log_lbl, log_color) = if is_logging {
-                            ("● 录制中", COLOR_ONLINE)
-                        } else {
-                            ("录制", TEXT_MUTED)
-                        };
-                        let log_tip = if is_logging {
-                            "停止录制会话日志"
-                        } else {
-                            "开始录制输出到 workspace/logs/"
-                        };
-                        let log_btn =
-                            Button::new(RichText::new(log_lbl).color(log_color).size(11.5))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE);
-                        if ui
-                            .add(log_btn)
-                            .on_hover_text(log_tip)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            action = StatusBarAction::ToggleLogging;
-                        }
 
                         if zoom_pct != 100 {
                             let zoom_btn = Button::new(
@@ -207,19 +172,70 @@ pub fn show_status_bar(
                             }
                         }
 
-                        ui.label(
-                            RichText::new(format!("{}×{}", term_size.0, term_size.1))
-                                .color(COLOR_IDLE)
-                                .monospace()
-                                .size(11.0),
-                        );
-                    }
+                        let log_tip = if is_logging {
+                            "录制中（点击停止日志录制）"
+                        } else {
+                            "开始录制会话日志到 workspace/logs/"
+                        };
+                        if icon_btn(
+                            ui,
+                            Vec2::new(20.0, 18.0),
+                            is_logging,
+                            TEXT_MUTED,
+                            COLOR_ONLINE,
+                            |p, c, col| paint_record(p, c, col, is_logging),
+                        )
+                        .on_hover_text(log_tip)
+                        .clicked()
+                        {
+                            action = StatusBarAction::ToggleLogging;
+                        }
 
-                    if let Some(msg) = toast {
-                        ui.label(RichText::new(msg).color(TEXT_MUTED).size(font_size));
-                    }
-                });
-            });
+                        let show_reconnect = has_target
+                            && matches!(
+                                snapshot.state,
+                                SessionState::Disconnected
+                                    | SessionState::Reconnecting { .. }
+                                    | SessionState::Error(_)
+                            );
+                        let show_disconnect = matches!(
+                            snapshot.state,
+                            SessionState::Connected
+                                | SessionState::Connecting
+                                | SessionState::Reconnecting { .. }
+                        );
+
+                        if show_reconnect
+                            && icon_btn(
+                                ui,
+                                Vec2::new(20.0, 18.0),
+                                false,
+                                TEXT_PRIMARY,
+                                COLOR_CYAN,
+                                paint_refresh,
+                            )
+                            .on_hover_text("立即重连")
+                            .clicked()
+                        {
+                            action = StatusBarAction::Reconnect;
+                        }
+                        if show_disconnect
+                            && icon_btn(
+                                ui,
+                                Vec2::new(20.0, 18.0),
+                                false,
+                                TEXT_MUTED,
+                                COLOR_ERROR,
+                                paint_power,
+                            )
+                            .on_hover_text("断开连接")
+                            .clicked()
+                        {
+                            action = StatusBarAction::Disconnect;
+                        }
+                    });
+                },
+            );
         });
 
     action
@@ -309,11 +325,14 @@ fn show_locked_badge(ui: &mut egui::Ui, lock: &FirmwareLockInfo) {
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(2.0, 12.0), egui::Sense::hover());
     ui.painter()
         .rect_filled(bar_rect, CornerRadius::same(1), COLOR_CYAN);
-    ui.label(
-        RichText::new(format!("已锁包: {} | {}", lock.filename, lock.short_sha256))
-            .color(TEXT_MUTED)
-            .monospace()
-            .size(11.5),
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!("已锁包: {} | {}", lock.filename, lock.short_sha256))
+                .color(TEXT_MUTED)
+                .monospace()
+                .size(11.5),
+        )
+        .truncate(),
     );
 }
 
@@ -383,14 +402,29 @@ fn format_xfer_summary(xfer: &TransferProgress) -> String {
 }
 
 fn stop_button(ui: &mut egui::Ui) -> egui::Response {
-    ui.add(
-        Button::new(RichText::new("急停").color(COLOR_ERROR).size(11.5).strong())
-            .fill(BG_HOVER)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(3))
-            .min_size(Vec2::new(42.0, 18.0)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(48.0, 18.0), egui::Sense::click());
+    let resp = resp
+        .on_hover_text("立即中止当前脚本或传输")
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let bg = if resp.hovered() {
+        Color32::from_rgb(0x3B, 0x1E, 0x22)
+    } else {
+        BG_HOVER
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+    paint_stop_square(
+        ui.painter(),
+        Pos2::new(rect.min.x + 10.0, rect.center().y),
+        COLOR_ERROR,
+    );
+    ui.painter().text(
+        Pos2::new(rect.min.x + 18.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "急停",
+        egui::FontId::proportional(11.0),
+        COLOR_ERROR,
+    );
+    resp
 }
 
 fn format_status_left(
