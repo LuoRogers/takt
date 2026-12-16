@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi;
@@ -8,14 +9,16 @@ use russh::ChannelMsg;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::TransferConfig;
-use crate::echo_buffer::EchoBuffer;
+use crate::echo_buffer::{CancelSignal, EchoBuffer};
 use crate::ssh_transport::{
     ActiveConnection, ConnectOutcome, ReconnectWait, RepaintThrottle, WorkerCtx, arm_reconnect,
     clear_pending_zmodem, close_connection, connect_interruptible, on_unexpected_drop,
-    process_incoming_bytes, publish_disconnected, publish_error, publish_snapshot, resize_term,
-    sniff_and_feed,
+    process_incoming_bytes, publish_disconnected, publish_error, publish_snapshot,
+    reply_exec_error, resize_term, sniff_and_feed, spawn_exec_command,
 };
-pub use crate::ssh_transport::{SessionBridge, SharedTerm, TermEventProxy, TermSize, lock_term};
+pub use crate::ssh_transport::{
+    ExecResult, SessionBridge, SharedTerm, TermEventProxy, TermSize, lock_term,
+};
 use crate::zmodem_bridge::{TransferOutcome, TransferProgress};
 use crate::zmodem_util::TransferStatus;
 use crate::zmodem_util::dispatch_zmodem;
@@ -53,6 +56,12 @@ pub enum UiCmd {
     ExpectZmodemReceive {
         save_name: Option<String>,
         done: oneshot::Sender<bool>,
+    },
+    ExecCommand {
+        cmd: String,
+        timeout: Duration,
+        cancel: CancelSignal,
+        reply: oneshot::Sender<Result<ExecResult, String>>,
     },
     CancelTransfer,
     Shutdown,
@@ -317,6 +326,14 @@ async fn session_worker(
                         UiCmd::ExpectZmodemReceive { save_name, done } => {
                             w.pending_receive = Some((save_name, done));
                         }
+                        UiCmd::ExecCommand {
+                            cmd,
+                            timeout,
+                            cancel,
+                            reply,
+                        } => {
+                            spawn_exec_command(&conn.handle, cmd, timeout, cancel, reply).await;
+                        }
                         UiCmd::CancelTransfer => clear_pending_zmodem(&mut w),
                         UiCmd::Disconnect => {
                             flush_sniff_tail(&mut w, &mut sniff_tail);
@@ -492,6 +509,9 @@ async fn session_worker(
                         UiCmd::ExpectZmodemReceive { save_name, done } => {
                             w.pending_receive = Some((save_name, done));
                         }
+                        UiCmd::ExecCommand { reply, .. } => {
+                            reply_exec_error(reply, "SSH session is reconnecting");
+                        }
                         UiCmd::SendBytes(_) => {}
                         UiCmd::CancelTransfer => clear_pending_zmodem(&mut w),
                         UiCmd::Shutdown => break,
@@ -521,6 +541,9 @@ async fn session_worker(
                 }
                 UiCmd::ExpectZmodemReceive { save_name, done } => {
                     w.pending_receive = Some((save_name, done));
+                }
+                UiCmd::ExecCommand { reply, .. } => {
+                    reply_exec_error(reply, "SSH session is not connected");
                 }
                 UiCmd::Disconnect => {
                     clear_pending_zmodem(&mut w);

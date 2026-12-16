@@ -21,7 +21,7 @@ Takt 内置无头 **Lua 5.4** 引擎（基于 `mlua` 异步运行时），面向
 
 ## 2. 宿主 API 完整参考
 
-Takt 向 Lua 全局环境注入 9 个正交只读模块：`term`、`fs`、`re`、`xfer`、`session`、`config`、`clipboard`、`time`、`ui`。
+Takt 向 Lua 全局环境注入 9 个正交宿主 API 模块：`term`、`fs`、`re`、`xfer`、`session`、`config`、`clipboard`、`time`、`ui`。
 
 ---
 
@@ -29,7 +29,7 @@ Takt 向 Lua 全局环境注入 9 个正交只读模块：`term`、`fs`、`re`�
 
 | 函数签名 | 说明 | 返回值 |
 | :--- | :--- | :--- |
-| `term.exec(cmd, timeout_ms?)` | **推荐**：自动标记游标并用打散哨兵执行命令（防 PTY 回显自匹配），返回干净输出与退出码（默认超时 15000ms） | 成功：`output, exit_code`<br>超时：`nil, nil` |
+| `term.exec(cmd, timeout_ms?)` | 通过 **SSH 协议原生独立 `exec` 通道**原样执行远端命令（不改写命令、不注入哨兵、不污染终端与命令历史；默认超时 15000ms） | 结束：`stdout, exit_code, stderr`<br>超时：`nil, nil, "timeout"` |
 | `term.expect(patterns, timeout_ms)` | 同时等待多个 Rust 正则分支，命中其一即返回分支序号（1-based）、完整匹配与捕获组 | 命中：`idx, full, cap1, ...`<br>超时：`nil` |
 | `term.wait_for(regex, timeout_ms)` | 等待远端新输出匹配指定 Rust 正则表达式，命中后自动推进游标 | 命中：`full, cap1, ...`<br>超时：`nil` |
 | `term.send(text)` | 原样发送字节（不附加回车） | 无 |
@@ -39,14 +39,22 @@ Takt 向 Lua 全局环境注入 9 个正交只读模块：`term`、`fs`、`re`�
 | `term.read()` | 读取上次 `mark()` 以来全部已清洗的回显文本并推进游标 | `string` |
 | `term.sleep(ms)` | 可被急停打断的异步等待（毫秒） | 无 |
 
+#### `term.exec` 使用边界说明
+- **零改写与独立隔离**：`term.exec` 直接在当前已认证 SSH 连接上新开独立 `exec` 子通道，原样将 `cmd` 交给远端 `sshd` 执行，原样返回 `stdout`、`stderr` 与 SSH 协议级 `exit_code`（非 0 退出码完全正常，不影响后续命令或主终端）。
+- **不继承 PTY 上下文**：独立 `exec` 通道以 SSH 登录用户身份在默认目录执行，**不继承交互式 PTY 中的 `cd` 目录、环境变量或 `sudo su` 提权状态**。需要提权请使用 `sudo -n ...`，或改用 `term.send_line` + `term.expect` / `term.wait_for` 操作交互式终端。
+- **非交互与超时**：不要对交互式问答、清屏或常驻命令使用 `term.exec`；超时后返回 `nil, nil, "timeout"` 并关闭独立子通道，对 `cp`、`sed -i`、`reboot` 等非幂等命令切勿在超时后盲目重试。
+
 #### 示例：`term.exec` 与 `term.expect`
 ```lua
--- 一行执行命令并拿到干净输出和退出码
-local out, code = term.exec("uname -r", 5000)
-if code ~= 0 then
-    error("获取内核版本失败")
+-- 在独立 SSH exec 通道中执行命令，原样获取 stdout、退出码与 stderr
+local out, code, err = term.exec("uname -r", 5000)
+if not out then
+    error("命令超时: " .. tostring(err))
 end
-ui.status("内核: " .. out)
+if code ~= 0 then
+    error("获取内核版本失败(" .. tostring(code) .. "): " .. err)
+end
+ui.status("内核: " .. out:gsub("%s+$", ""))
 
 -- 多分支交互等待
 term.mark()

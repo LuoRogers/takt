@@ -708,6 +708,11 @@ async fn pick_send_files(
                     Some(other @ (UiCmd::Connect(_) | UiCmd::ReconnectNow | UiCmd::UpdateTransferConfig(_))) => {
                         return PickResult::DeferredCmd(Box::new(other));
                     }
+                    Some(UiCmd::ExecCommand { reply, .. }) => {
+                        if reply.send(Err("SSH session busy with ZModem transfer".to_string())).is_err() {
+                            eprintln!("exec reply receiver dropped during ZModem file pick");
+                        }
+                    }
                     Some(_) => {}
                 }
             }
@@ -770,6 +775,11 @@ async fn wait_next_wire_or_cmd(
                     Some(UiCmd::Shutdown) | None => return WireWait::Shutdown,
                     Some(other @ (UiCmd::Connect(_) | UiCmd::ReconnectNow | UiCmd::UpdateTransferConfig(_))) => {
                         return WireWait::DeferredCmd(Box::new(other));
+                    }
+                    Some(UiCmd::ExecCommand { reply, .. }) => {
+                        if reply.send(Err("SSH session busy with ZModem transfer".to_string())).is_err() {
+                            eprintln!("exec reply receiver dropped during ZModem transfer");
+                        }
                     }
                     Some(_) => {}
                 }

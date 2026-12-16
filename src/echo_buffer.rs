@@ -10,7 +10,7 @@ use tokio::sync::{Notify, watch};
 
 const MAX_ECHO_BYTES: usize = 128 * 1024;
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CancelSignal {
     flag: Arc<AtomicBool>,
     tx: Arc<watch::Sender<bool>>,

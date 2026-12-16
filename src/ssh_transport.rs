@@ -8,14 +8,22 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi;
 use eframe::egui;
-use russh::Channel;
 use russh::client;
+use russh::{Channel, ChannelMsg};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::TransferConfig;
-use crate::echo_buffer::EchoBuffer;
+use crate::echo_buffer::{CancelSignal, EchoBuffer};
 use crate::ssh_session::{ConnectParams, SessionSnapshot, SessionState, UiCmd};
 use crate::zmodem_util::{ZmodemTrigger, split_sniff_chunk};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<u32>,
+    pub timed_out: bool,
+}
 
 #[derive(Clone)]
 pub struct SessionBridge {
@@ -70,6 +78,27 @@ impl SessionBridge {
         self.cmd_tx
             .send(UiCmd::CancelTransfer)
             .map_err(|err| format!("session worker unavailable: {err}"))
+    }
+
+    pub async fn exec_command(
+        &self,
+        cmd: String,
+        timeout: Duration,
+        cancel: CancelSignal,
+    ) -> Result<ExecResult, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(UiCmd::ExecCommand {
+                cmd,
+                timeout,
+                cancel: cancel.clone(),
+                reply: reply_tx,
+            })
+            .map_err(|err| format!("session worker unavailable: {err}"))?;
+        tokio::select! {
+            () = cancel.cancelled() => Err("aborted".to_string()),
+            res = reply_rx => res.map_err(|_| "SSH session closed during exec".to_string())?,
+        }
     }
 }
 
@@ -367,6 +396,9 @@ pub(crate) async fn connect_interruptible(
                     Some(UiCmd::ExpectZmodemReceive { save_name, done }) => {
                         w.pending_receive = Some((save_name, done));
                     }
+                    Some(UiCmd::ExecCommand { reply, .. }) => {
+                        reply_exec_error(reply, "SSH session is connecting");
+                    }
                     Some(UiCmd::CancelTransfer) => clear_pending_zmodem(w),
                     Some(UiCmd::Shutdown) | None => return ConnectOutcome::Shutdown,
                     Some(UiCmd::ReconnectNow | UiCmd::SendBytes(_)) => {}
@@ -496,5 +528,140 @@ pub(crate) async fn close_connection(conn: ActiveConnection) {
         .is_err()
     {
         eprintln!("SSH close_connection timed out after 2s");
+    }
+}
+
+pub(crate) fn reply_exec_error(reply: oneshot::Sender<Result<ExecResult, String>>, reason: &str) {
+    if reply.send(Err(reason.to_string())).is_err() {
+        eprintln!("exec reply receiver dropped: {reason}");
+    }
+}
+
+pub(crate) async fn spawn_exec_command(
+    handle: &client::Handle<AcceptAllHandler>,
+    cmd: String,
+    timeout: Duration,
+    cancel: CancelSignal,
+    reply: oneshot::Sender<Result<ExecResult, String>>,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let open_res = tokio::select! {
+        () = cancel.cancelled() => {
+            reply_exec_error(reply, "aborted");
+            return;
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            if reply.send(Ok(ExecResult {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: None,
+                timed_out: true,
+            })).is_err() {
+                eprintln!("exec reply receiver dropped on open timeout");
+            }
+            return;
+        }
+        res = handle.channel_open_session() => res,
+    };
+
+    let channel = match open_res {
+        Ok(ch) => ch,
+        Err(err) => {
+            reply_exec_error(reply, &format!("open SSH exec channel failed: {err}"));
+            return;
+        }
+    };
+
+    tokio::spawn(async move {
+        let outcome = run_exec_channel(channel, &cmd, deadline, &cancel).await;
+        if reply.send(outcome).is_err() {
+            eprintln!("exec reply receiver dropped before completion");
+        }
+    });
+}
+
+async fn run_exec_channel(
+    mut channel: Channel<client::Msg>,
+    cmd: &str,
+    deadline: tokio::time::Instant,
+    cancel: &CancelSignal,
+) -> Result<ExecResult, String> {
+    let exec_res = tokio::select! {
+        () = cancel.cancelled() => {
+            close_exec_channel(&channel).await;
+            return Err("aborted".to_string());
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            close_exec_channel(&channel).await;
+            return Ok(ExecResult {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: None,
+                timed_out: true,
+            });
+        }
+        res = channel.exec(true, cmd.as_bytes()) => res,
+    };
+    if let Err(err) = exec_res {
+        close_exec_channel(&channel).await;
+        return Err(format!("SSH exec request failed: {err}"));
+    }
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code: Option<u32> = None;
+
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                close_exec_channel(&channel).await;
+                return Err("aborted".to_string());
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                close_exec_channel(&channel).await;
+                return Ok(ExecResult {
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                    exit_code,
+                    timed_out: true,
+                });
+            }
+            msg = channel.wait() => {
+                match msg {
+                    Some(ChannelMsg::Data { data }) => {
+                        stdout.extend_from_slice(data.as_ref());
+                    }
+                    Some(ChannelMsg::ExtendedData { data, ext }) => {
+                        if ext == 1 {
+                            stderr.extend_from_slice(data.as_ref());
+                        }
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_code = Some(exit_status);
+                    }
+                    Some(ChannelMsg::Failure) => {
+                        close_exec_channel(&channel).await;
+                        return Err("remote SSH server rejected exec request".to_string());
+                    }
+                    Some(ChannelMsg::Close) | None => break,
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    Ok(ExecResult {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        exit_code,
+        timed_out: false,
+    })
+}
+
+async fn close_exec_channel(channel: &Channel<client::Msg>) {
+    match tokio::time::timeout(Duration::from_secs(1), channel.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => eprintln!("SSH exec channel close error: {err}"),
+        Err(_) => eprintln!("SSH exec channel close timed out"),
     }
 }

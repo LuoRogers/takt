@@ -18,13 +18,13 @@
 - **公开接口**：`CancelSignal` / `EchoMatch` / `AnsiStripState` / `EchoBuffer`（`push_bytes` / `mark` / `read_since_mark` / `wait_for` / `wait_for_any` / `set_log_file` / `is_logging`）/ `strip_ansi_into`
 
 ## `src/lua_runner.rs` & `src/lua_api.rs`
-- **职责**：无头 `mlua`（Lua 5.4 vendored + async + send）执行器（200 指令步进急停钩子），注册正交宿主 API：`term`（含防回显自匹配 `exec` / 多分支 `expect` / `read` / `ctrl_c`）/ `fs`（`write`、`append`、`append_unique` 通过进程内短锁串行；`append_unique(path, key, line)` 按简单 CSV 第 2 列精确去重）/ `re`（Rust 正则）/ `xfer`（含 `rz_files` 多文件与 RAII 取消保护）/ `session` / `config`（`all()` 包含明文密码）/ `clipboard`（双向读写）/ `time` / `ui` 与单测。
+- **职责**：无头 `mlua`（Lua 5.4 vendored + async + send）执行器（200 指令步进急停钩子），注册正交宿主 API：`term`（含基于 SSH 原生独立 `exec` 通道的零改写 `exec` / 多分支 `expect` / `read` / `ctrl_c`）/ `fs`（`write`、`append`、`append_unique` 通过进程内短锁串行；`append_unique(path, key, line)` 按简单 CSV 第 2 列精确去重）/ `re`（Rust 正则）/ `xfer`（含 `rz_files` 多文件与 RAII 取消保护）/ `session` / `config`（`all()` 包含明文密码）/ `clipboard`（双向读写）/ `time` / `ui` 与单测。
 
 ## `src/zmodem_util.rs` & `src/zmodem_bridge.rs`
 - **职责**：ZModem 帧头探测与跨包前缀暂存长度（`trailing_zmodem_prefix_len`）、文件名清洗、`.tar.gz` 重名时间戳、流式 6 位短 SHA-256、委派调度 `dispatch_zmodem` 及基于 `zmodem2 0.7` 的流式大文件 `rz`/`sz` 引擎。`TransferOutcome { status, trailing, notice }` 统一承载状态、未消费输入字节和清理提示。接收端取消或中止时删除半成品，传输等待期透传连接切换命令 `DeferredCmd`，文件选择由 `std::thread::spawn` 避免阻塞 Tokio，取消序列为 10×CAN。
 
 ## `src/ssh_transport.rs` & `src/ssh_session.rs`
-- **职责**：`russh` 连接（10s 握手超时、2s 关闭超时、`15s×3` Keepalive 保活、可选 `identity_file` 公钥认证自动回退密码）、无锁动态重绘节流（`set_repaint_interval_ms`：单标签 60Hz / 平铺 25Hz）、`SharedTerm` 网格锁、`EchoBuffer` 旁路喂入与实时日志开关、断线自动重连状态机与 ZModem 拦截委派。
+- **职责**：`russh` 连接（10s 握手超时、2s 关闭超时、`15s×3` Keepalive 保活、可选 `identity_file` 公钥认证自动回退密码）、SSH 原生独立 `exec` 通道（`ExecResult` / `spawn_exec_command`，零命令改写、支持超时与 `CancelSignal` 急停）、无锁动态重绘节流（`set_repaint_interval_ms`：单标签 60Hz / 平铺 25Hz）、`SharedTerm` 网格锁、`EchoBuffer` 旁路喂入与实时日志开关、断线自动重连状态机与 ZModem 拦截委派。
 
 ## `src/ui/`
 - `mod.rs`：UI 模块导出。

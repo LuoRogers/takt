@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +17,6 @@ use crate::lua_runner::{ConfirmSlot, LuaUiState, PendingConfirm};
 use crate::ssh_session::{SessionBridge, SessionState};
 
 static FS_WRITE_LOCK: Mutex<()> = Mutex::new(());
-static EXEC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TransferCancelGuard {
     bridge: SessionBridge,
@@ -171,36 +170,33 @@ fn register_term_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     )?;
 
     let b = ctx.bridge.clone();
-    let echo = ctx.bridge.echo();
     let cancel = ctx.cancel.clone();
     tbl.set(
         "exec",
         lua.create_async_function(move |lua, (cmd, timeout_ms): (String, Option<u64>)| {
             let b = b.clone();
-            let echo = Arc::clone(&echo);
             let cancel = cancel.clone();
             async move {
-                let seq = EXEC_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tok = format!("T{seq}");
-                let (wire_cmd, re) = build_exec_command(&cmd, &tok);
-                echo.mark();
-                b.send_bytes(wire_cmd.into_bytes())
-                    .map_err(mlua::Error::runtime)?;
                 let timeout = Duration::from_millis(timeout_ms.unwrap_or(15_000));
-                let matched = echo
-                    .wait_for(&re, timeout, &cancel)
+                let res = b
+                    .exec_command(cmd, timeout, cancel)
                     .await
                     .map_err(mlua::Error::runtime)?;
-                let Some(m) = matched else {
-                    return Ok(MultiValue::from_vec(vec![Value::Nil, Value::Nil]));
+                if res.timed_out {
+                    return Ok(MultiValue::from_vec(vec![
+                        Value::Nil,
+                        Value::Nil,
+                        Value::String(lua.create_string("timeout")?),
+                    ]));
+                }
+                let code_val = match res.exit_code {
+                    Some(code) => Value::Integer(i64::from(code)),
+                    None => Value::Nil,
                 };
-                let body = m.groups.first().map(String::as_str).unwrap_or("");
-                let code_str = m.groups.get(1).map(String::as_str).unwrap_or("0");
-                let exit_code = code_str.parse::<i64>().unwrap_or(-1);
-                let clean = clean_exec_output(body);
                 Ok(MultiValue::from_vec(vec![
-                    Value::String(lua.create_string(&clean)?),
-                    Value::Integer(exit_code),
+                    Value::String(lua.create_string(&res.stdout)?),
+                    code_val,
+                    Value::String(lua.create_string(&res.stderr)?),
                 ]))
             }
         })?,
@@ -709,25 +705,6 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     lua.globals().set("ui", tbl)
 }
 
-/// Builds a shell command with split-quoted start/end sentinels so PTY command echo
-/// can never prematurely match the output regex.
-pub(crate) fn build_exec_command(cmd: &str, token: &str) -> (String, Regex) {
-    let wire = format!(
-        "printf '__TAKT_B''EGIN_%s__\\n' '{token}'; {cmd}; printf '\\n__TAKT_E''XIT_%s_%d__\\n' '{token}' $?\r"
-    );
-    let pattern = format!(r"(?s)__TAKT_BEGIN_{token}__\r?\n(.*?)__TAKT_EXIT_{token}_(\d+)__");
-    let re = Regex::new(&pattern).expect("exec sentinel regex is valid");
-    (wire, re)
-}
-
-pub(crate) fn clean_exec_output(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n");
-    normalized
-        .strip_suffix('\n')
-        .unwrap_or(&normalized)
-        .to_string()
-}
-
 fn resolve_fs_path(raw: &str) -> mlua::Result<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -819,26 +796,7 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{
-        build_exec_command, clean_exec_output, fs_append_locked, fs_append_unique_locked,
-        fs_write_locked,
-    };
-
-    #[test]
-    fn exec_sentinel_ignores_pty_command_echo_and_extracts_clean_output() {
-        let (wire, re) = build_exec_command("echo hello && false", "T42");
-        // Simulate interactive PTY echoing the exact sent command before running it
-        let pty_stream = format!(
-            "root@box:~# {wire}\r\n__TAKT_BEGIN_T42__\r\nhello\r\n\r\n__TAKT_EXIT_T42_1__\r\nroot@box:~# "
-        );
-
-        // Must NOT match the echoed command line alone before real output arrives
-        assert!(re.captures(&format!("root@box:~# {wire}\r\n")).is_none());
-
-        let caps = re.captures(&pty_stream).expect("must match real output");
-        assert_eq!(clean_exec_output(&caps[1]), "hello\n");
-        assert_eq!(&caps[2], "1");
-    }
+    use super::{fs_append_locked, fs_append_unique_locked, fs_write_locked};
 
     #[test]
     fn fs_write_and_append_create_parents_cleanly() {
