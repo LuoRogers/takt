@@ -59,6 +59,7 @@ pub enum UiCmd {
     },
     ExecCommand {
         cmd: String,
+        stdin: Option<Vec<u8>>,
         timeout: Duration,
         cancel: CancelSignal,
         reply: oneshot::Sender<Result<ExecResult, String>>,
@@ -328,11 +329,13 @@ async fn session_worker(
                         }
                         UiCmd::ExecCommand {
                             cmd,
+                            stdin,
                             timeout,
                             cancel,
                             reply,
                         } => {
-                            spawn_exec_command(&conn.handle, cmd, timeout, cancel, reply).await;
+                            spawn_exec_command(&conn.handle, cmd, stdin, timeout, cancel, reply)
+                                .await;
                         }
                         UiCmd::CancelTransfer => clear_pending_zmodem(&mut w),
                         UiCmd::Disconnect => {

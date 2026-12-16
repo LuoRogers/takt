@@ -173,13 +173,14 @@ fn register_term_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     let cancel = ctx.cancel.clone();
     tbl.set(
         "exec",
-        lua.create_async_function(move |lua, (cmd, timeout_ms): (String, Option<u64>)| {
+        lua.create_async_function(move |lua, (cmd, opts): (String, Value)| {
+            let parsed = parse_exec_opts(opts);
             let b = b.clone();
             let cancel = cancel.clone();
             async move {
-                let timeout = Duration::from_millis(timeout_ms.unwrap_or(15_000));
+                let (timeout, stdin) = parsed?;
                 let res = b
-                    .exec_command(cmd, timeout, cancel)
+                    .exec_command(cmd, stdin, timeout, cancel)
                     .await
                     .map_err(mlua::Error::runtime)?;
                 if res.timed_out {
@@ -705,6 +706,42 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     lua.globals().set("ui", tbl)
 }
 
+fn parse_exec_opts(val: Value) -> mlua::Result<(Duration, Option<Vec<u8>>)> {
+    const DEFAULT_EXEC_TIMEOUT_MS: u64 = 15_000;
+    match val {
+        Value::Nil => Ok((Duration::from_millis(DEFAULT_EXEC_TIMEOUT_MS), None)),
+        Value::Integer(ms) if ms >= 0 => Ok((Duration::from_millis(ms as u64), None)),
+        Value::Number(ms) if ms.is_finite() && ms >= 0.0 => {
+            Ok((Duration::from_millis(ms as u64), None))
+        }
+        Value::Table(tbl) => {
+            let timeout_ms = match tbl.get::<Value>("timeout")? {
+                Value::Nil => DEFAULT_EXEC_TIMEOUT_MS,
+                Value::Integer(ms) if ms >= 0 => ms as u64,
+                Value::Number(ms) if ms.is_finite() && ms >= 0.0 => ms as u64,
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "term.exec opts.timeout must be a non-negative number",
+                    ));
+                }
+            };
+            let stdin = match tbl.get::<Value>("stdin")? {
+                Value::Nil => None,
+                Value::String(s) => Some(s.as_bytes().to_vec()),
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "term.exec opts.stdin must be a string",
+                    ));
+                }
+            };
+            Ok((Duration::from_millis(timeout_ms), stdin))
+        }
+        _ => Err(mlua::Error::runtime(
+            "term.exec 2nd argument must be a timeout number or options table",
+        )),
+    }
+}
+
 fn resolve_fs_path(raw: &str) -> mlua::Result<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -796,7 +833,33 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{fs_append_locked, fs_append_unique_locked, fs_write_locked};
+    use std::time::Duration;
+
+    use mlua::{Lua, Value};
+
+    use super::{fs_append_locked, fs_append_unique_locked, fs_write_locked, parse_exec_opts};
+
+    #[test]
+    fn parses_term_exec_timeout_and_stdin_options() {
+        let lua = Lua::new();
+        assert_eq!(
+            parse_exec_opts(Value::Nil).expect("nil"),
+            (Duration::from_millis(15_000), None)
+        );
+        assert_eq!(
+            parse_exec_opts(Value::Integer(3_000)).expect("int"),
+            (Duration::from_millis(3_000), None)
+        );
+        let tbl = lua.create_table().expect("table");
+        tbl.set("timeout", 8_000).expect("set timeout");
+        tbl.set("stdin", "secret\n").expect("set stdin");
+        assert_eq!(
+            parse_exec_opts(Value::Table(tbl)).expect("table"),
+            (Duration::from_millis(8_000), Some(b"secret\n".to_vec()))
+        );
+        assert!(parse_exec_opts(Value::Integer(-1)).is_err());
+        assert!(parse_exec_opts(Value::Boolean(true)).is_err());
+    }
 
     #[test]
     fn fs_write_and_append_create_parents_cleanly() {

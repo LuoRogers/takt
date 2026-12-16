@@ -83,6 +83,7 @@ impl SessionBridge {
     pub async fn exec_command(
         &self,
         cmd: String,
+        stdin: Option<Vec<u8>>,
         timeout: Duration,
         cancel: CancelSignal,
     ) -> Result<ExecResult, String> {
@@ -90,6 +91,7 @@ impl SessionBridge {
         self.cmd_tx
             .send(UiCmd::ExecCommand {
                 cmd,
+                stdin,
                 timeout,
                 cancel: cancel.clone(),
                 reply: reply_tx,
@@ -540,6 +542,7 @@ pub(crate) fn reply_exec_error(reply: oneshot::Sender<Result<ExecResult, String>
 pub(crate) async fn spawn_exec_command(
     handle: &client::Handle<AcceptAllHandler>,
     cmd: String,
+    stdin: Option<Vec<u8>>,
     timeout: Duration,
     cancel: CancelSignal,
     reply: oneshot::Sender<Result<ExecResult, String>>,
@@ -573,7 +576,7 @@ pub(crate) async fn spawn_exec_command(
     };
 
     tokio::spawn(async move {
-        let outcome = run_exec_channel(channel, &cmd, deadline, &cancel).await;
+        let outcome = run_exec_channel(channel, &cmd, stdin.as_deref(), deadline, &cancel).await;
         if reply.send(outcome).is_err() {
             eprintln!("exec reply receiver dropped before completion");
         }
@@ -583,6 +586,7 @@ pub(crate) async fn spawn_exec_command(
 async fn run_exec_channel(
     mut channel: Channel<client::Msg>,
     cmd: &str,
+    stdin: Option<&[u8]>,
     deadline: tokio::time::Instant,
     cancel: &CancelSignal,
 ) -> Result<ExecResult, String> {
@@ -605,6 +609,52 @@ async fn run_exec_channel(
     if let Err(err) = exec_res {
         close_exec_channel(&channel).await;
         return Err(format!("SSH exec request failed: {err}"));
+    }
+
+    if let Some(input) = stdin
+        && !input.is_empty()
+    {
+        let write_res = tokio::select! {
+            () = cancel.cancelled() => {
+                close_exec_channel(&channel).await;
+                return Err("aborted".to_string());
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                close_exec_channel(&channel).await;
+                return Ok(ExecResult {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: None,
+                    timed_out: true,
+                });
+            }
+            res = channel.data(input) => res,
+        };
+        if let Err(err) = write_res {
+            close_exec_channel(&channel).await;
+            return Err(format!("SSH exec stdin write failed: {err}"));
+        }
+    }
+
+    let eof_res = tokio::select! {
+        () = cancel.cancelled() => {
+            close_exec_channel(&channel).await;
+            return Err("aborted".to_string());
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            close_exec_channel(&channel).await;
+            return Ok(ExecResult {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: None,
+                timed_out: true,
+            });
+        }
+        res = channel.eof() => res,
+    };
+    if let Err(err) = eof_res {
+        close_exec_channel(&channel).await;
+        return Err(format!("SSH exec stdin eof failed: {err}"));
     }
 
     let mut stdout = Vec::new();

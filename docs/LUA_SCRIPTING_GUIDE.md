@@ -29,7 +29,7 @@ Takt 向 Lua 全局环境注入 9 个正交宿主 API 模块：`term`、`fs`、`
 
 | 函数签名 | 说明 | 返回值 |
 | :--- | :--- | :--- |
-| `term.exec(cmd, timeout_ms?)` | 通过 **SSH 协议原生独立 `exec` 通道**原样执行远端命令（不改写命令、不注入哨兵、不污染终端与命令历史；默认超时 15000ms） | 结束：`stdout, exit_code, stderr`<br>超时：`nil, nil, "timeout"` |
+| `term.exec(cmd, opts?)` | 通过 **SSH 协议原生独立 `exec` 通道**原样执行远端命令（零改写、不污染终端与历史）。第 2 参数可传毫秒超时（默认 `15000`）或配置表 `{ timeout = ms, stdin = "..." }`（写入后自动发 EOF） | 结束：`stdout, exit_code, stderr`<br>超时：`nil, nil, "timeout"` |
 | `term.expect(patterns, timeout_ms)` | 同时等待多个 Rust 正则分支，命中其一即返回分支序号（1-based）、完整匹配与捕获组 | 命中：`idx, full, cap1, ...`<br>超时：`nil` |
 | `term.wait_for(regex, timeout_ms)` | 等待远端新输出匹配指定 Rust 正则表达式，命中后自动推进游标 | 命中：`full, cap1, ...`<br>超时：`nil` |
 | `term.send(text)` | 原样发送字节（不附加回车） | 无 |
@@ -44,9 +44,9 @@ Takt 向 Lua 全局环境注入 9 个正交宿主 API 模块：`term`、`fs`、`
 - **不继承 PTY 上下文**：独立 `exec` 通道以 SSH 登录用户身份在默认目录执行，**不继承交互式 PTY 中的 `cd` 目录、环境变量或 `sudo su` 提权状态**。需要提权请使用 `sudo -n ...`，或改用 `term.send_line` + `term.expect` / `term.wait_for` 操作交互式终端。
 - **非交互与超时**：不要对交互式问答、清屏或常驻命令使用 `term.exec`；超时后返回 `nil, nil, "timeout"` 并关闭独立子通道，对 `cp`、`sed -i`、`reboot` 等非幂等命令切勿在超时后盲目重试。
 
-#### 示例：`term.exec` 与 `term.expect`
+#### 示例：`term.exec`（含 `stdin` 免交互提权）与 `term.expect`
 ```lua
--- 在独立 SSH exec 通道中执行命令，原样获取 stdout、退出码与 stderr
+-- 1. 普通非交互命令：原样获取 stdout、退出码与 stderr
 local out, code, err = term.exec("uname -r", 5000)
 if not out then
     error("命令超时: " .. tostring(err))
@@ -55,6 +55,25 @@ if code ~= 0 then
     error("获取内核版本失败(" .. tostring(code) .. "): " .. err)
 end
 ui.status("内核: " .. out:gsub("%s+$", ""))
+
+-- 2. 通过原生 stdin 管道免交互 sudo（密码不进命令行、ps 与 bash 历史）
+local function sudo_exec(cmd, timeout)
+    local pwd = config.get("password") or ""
+    return term.exec("sudo -S -p '' " .. cmd, {
+        timeout = timeout or 15000,
+        stdin = pwd .. "\n",
+    })
+end
+
+-- 3. 多步操作一次提权并共享 cd / 环境变量
+local out2, code2, err2 = sudo_exec([[sh -c '
+    set -e
+    cd /etc/udev/rules.d
+    cp -a 70-persistent-net.rules 70-persistent-net.rules.bak
+']], 10000)
+if code2 ~= 0 then
+    error("执行失败: " .. tostring(err2))
+end
 
 -- 多分支交互等待
 term.mark()

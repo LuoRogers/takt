@@ -113,7 +113,7 @@ action = { type = "lua", script = "scripts/batch_flash.lua" }
 
 | API | 说明 |
 | --- | --- |
-| `term.exec(cmd, [timeout_ms])` | 通过 SSH 独立 `exec` 通道原样执行命令（零改写、不污染终端与历史），返回 `stdout, exit_code, stderr` |
+| `term.exec(cmd, [timeout_ms \| { timeout, stdin }])` | 通过 SSH 独立 `exec` 通道原样执行命令（零改写、支持原生 `stdin` 管道），返回 `stdout, exit_code, stderr` |
 | `term.expect(patterns, timeout_ms)` | 多分支 Rust 正则同时等待，返回 `idx, full, caps...` |
 | `term.send(str)` / `term.send_line(str)` / `term.ctrl_c()` | 发送内容 / 补 `\r` / 发送 `SIGINT` |
 | `term.mark()` / `term.read()` / `term.wait_for(regex, timeout_ms)` / `term.sleep(ms)` | 回显游标、读取清洗输出、单正则等待与可急停延时 |
