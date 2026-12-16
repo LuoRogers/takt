@@ -15,7 +15,7 @@ use crate::ui::theme::{
     BG_BAR, BG_CANVAS, BG_HOVER, BORDER_INPUT, BORDER_SUBTLE, COLOR_CONNECTING, COLOR_CYAN,
     COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
-use crate::ui::widgets::{hairline_h, input_frame, menu_item, pulse_alpha};
+use crate::ui::widgets::{flat_button, hairline_h, input_frame, menu_item, pulse_alpha};
 
 const DRAWER_DEFAULT_WIDTH: f32 = 288.0;
 const ROW_HEIGHT: f32 = 31.0;
@@ -189,7 +189,7 @@ pub fn show_cmd_panel(
                         ui.vertical_centered(|ui| {
                             ui.label(RichText::new("无匹配命令").color(COLOR_IDLE).size(12.0));
                             if !state.search.is_empty()
-                                && flat_btn(
+                                && flat_button(
                                     ui,
                                     "清空搜索",
                                     COLOR_CYAN,
@@ -528,7 +528,8 @@ fn show_group_and_tools_row(
                     if esc {
                         keep = false;
                     } else if enter
-                        || flat_btn(ui, "确定", COLOR_CYAN, BG_HOVER, 11.0, [36.0, 20.0]).clicked()
+                        || flat_button(ui, "确定", COLOR_CYAN, BG_HOVER, 11.0, [36.0, 20.0])
+                            .clicked()
                     {
                         let trimmed = draft_name.trim().to_string();
                         if !trimmed.is_empty() && trimmed != old_name {
@@ -542,7 +543,7 @@ fn show_group_and_tools_row(
                         }
                         keep = false;
                     }
-                    if flat_btn(
+                    if flat_button(
                         ui,
                         "取消",
                         TEXT_MUTED,
@@ -562,24 +563,6 @@ fn show_group_and_tools_row(
         }
     });
     action
-}
-
-fn flat_btn(
-    ui: &mut egui::Ui,
-    text: &str,
-    fg: Color32,
-    bg: Color32,
-    size: f32,
-    min_size: [f32; 2],
-) -> egui::Response {
-    ui.add(
-        Button::new(RichText::new(text).color(fg).size(size))
-            .fill(bg)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::from(min_size)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn group_capsule(ui: &mut egui::Ui, label: &str, active: bool, max_width: f32) -> egui::Response {

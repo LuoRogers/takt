@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::mpsc;
 
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Margin,
@@ -7,20 +6,22 @@ use eframe::egui::{
 };
 
 use crate::commands::{Action, CommandItem, next_command_id};
+use crate::ui::file_picker::{FilePicker, PickResult};
 use crate::ui::icons::{icon_btn, paint_cross, paint_folder};
 use crate::ui::theme::{
     BG_BAR, BG_CANVAS, BG_HOVER, BORDER_INPUT, BORDER_POPOVER, COLOR_CYAN, COLOR_ERROR,
     COLOR_ONLINE, DANGER_BG, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::ui::widgets::{
-    ghost_btn, hairline_h, input_frame, primary_btn, segmented_two, toggle_switch,
+    FormRow, TextField, ghost_btn, hairline_h, input_frame, primary_btn, segmented_two,
+    toggle_switch,
 };
 
 const HINT_COLOR: Color32 = Color32::from_rgb(0x5C, 0x63, 0x70);
 
 enum PickerKind {
-    RzFiles(mpsc::Receiver<Option<Vec<PathBuf>>>),
-    LuaScript(mpsc::Receiver<Option<PathBuf>>),
+    RzFiles,
+    LuaScript,
 }
 
 #[derive(PartialEq)]
@@ -49,7 +50,8 @@ pub struct CmdEditorDraft {
     confirm_discard: bool,
     focus_name_next: bool,
     baseline: DraftSnapshot,
-    picker: Option<PickerKind>,
+    picker_kind: Option<PickerKind>,
+    picker: FilePicker,
 }
 
 impl CmdEditorDraft {
@@ -93,7 +95,8 @@ impl CmdEditorDraft {
                 enter: true,
                 rz_files: Vec::new(),
             },
-            picker: None,
+            picker_kind: None,
+            picker: FilePicker::new(),
         };
         draft.baseline = draft.snapshot();
         draft
@@ -133,7 +136,8 @@ impl CmdEditorDraft {
                 enter: true,
                 rz_files: Vec::new(),
             },
-            picker: None,
+            picker_kind: None,
+            picker: FilePicker::new(),
         };
         draft.baseline = draft.snapshot();
         draft
@@ -163,64 +167,48 @@ impl CmdEditorDraft {
     }
 
     fn poll_picker(&mut self) {
-        let Some(picker) = &self.picker else {
+        let Some(result) = self.picker.poll() else {
             return;
         };
-        match picker {
-            PickerKind::RzFiles(rx) => match rx.try_recv() {
-                Ok(Some(paths)) => {
-                    for p in paths {
-                        if !self.rz_files.contains(&p) {
-                            self.rz_files.push(p);
-                        }
+        let Some(kind) = self.picker_kind.take() else {
+            return;
+        };
+        match (kind, result) {
+            (PickerKind::RzFiles, PickResult::Picked(paths)) => {
+                for p in paths {
+                    if !self.rz_files.contains(&p) {
+                        self.rz_files.push(p);
                     }
-                    if !self.rz_files.is_empty() && self.body.trim().is_empty() {
-                        self.body = "rz -y".to_string();
-                    }
-                    self.picker = None;
                 }
-                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.picker = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            },
-            PickerKind::LuaScript(rx) => match rx.try_recv() {
-                Ok(Some(path)) => {
+                if !self.rz_files.is_empty() && self.body.trim().is_empty() {
+                    self.body = "rz -y".to_string();
+                }
+            }
+            (PickerKind::LuaScript, PickResult::Picked(paths)) => {
+                if let Some(path) = paths.into_iter().next() {
                     self.body = path.to_string_lossy().to_string();
-                    self.picker = None;
                 }
-                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.picker = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            },
+            }
+            (_, PickResult::Cancelled) => {}
         }
     }
 
     fn spawn_rz_picker(&mut self, ctx: egui::Context) {
-        if self.picker.is_some() {
+        if self.picker.is_pending() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.picker = Some(PickerKind::RzFiles(rx));
-        std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new().pick_files();
-            if tx.send(picked).is_ok() {
-                ctx.request_repaint();
-            }
-        });
+        if self.picker.pick_files(&ctx) {
+            self.picker_kind = Some(PickerKind::RzFiles);
+        }
     }
 
     fn spawn_lua_picker(&mut self, ctx: egui::Context) {
-        if self.picker.is_some() {
+        if self.picker.is_pending() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.picker = Some(PickerKind::LuaScript(rx));
-        std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
-                .add_filter("Lua 脚本", &["lua"])
-                .pick_file();
-            if tx.send(picked).is_ok() {
-                ctx.request_repaint();
-            }
-        });
+        if self.picker.pick_lua_script(&ctx) {
+            self.picker_kind = Some(PickerKind::LuaScript);
+        }
     }
 
     fn build(&self) -> Result<CommandItem, String> {
@@ -273,7 +261,7 @@ pub fn show_inline_editor(
     if draft.error.is_some() && draft.build().is_ok() {
         draft.error = None;
     }
-    if draft.picker.is_none()
+    if !draft.picker.is_pending()
         && ui
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
@@ -283,7 +271,7 @@ pub fn show_inline_editor(
         }
         draft.request_close();
     }
-    let save_shortcut = draft.picker.is_none()
+    let save_shortcut = !draft.picker.is_pending()
         && ui
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Enter));
@@ -382,51 +370,44 @@ pub fn show_inline_editor(
                 });
             }
 
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    Vec2::new(40.0, 24.0),
-                    egui::Label::new(RichText::new("类型").color(TEXT_MUTED).size(12.0)),
-                );
-                segmented_two(ui, "发送", "Lua", &mut draft.is_lua);
-            });
+            FormRow::new("类型")
+                .label_width(40.0)
+                .align_right()
+                .spacing(6.0)
+                .show(ui, |ui| {
+                    segmented_two(ui, "发送", "Lua", &mut draft.is_lua);
+                });
 
             if draft.is_lua {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add_sized(
-                        Vec2::new(40.0, 24.0),
-                        egui::Label::new(RichText::new("脚本").color(TEXT_MUTED).size(12.0)),
-                    );
-                    let id = Id::new(("takt_cmd_lua_path", draft.id.as_str()));
-                    let focused = ui.ctx().memory(|m| m.has_focus(id));
-                    let w = (ui.available_width() - 26.0 - 6.0).max(24.0);
-                    ui.add(
-                        TextEdit::singleline(&mut draft.body)
-                            .id(id)
-                            .frame(input_frame(BG_CANVAS, focused, 4, Margin::symmetric(7, 4)))
-                            .desired_width(w)
-                            .hint_text(
-                                RichText::new("scripts/batch_flash.lua")
-                                    .color(HINT_COLOR)
-                                    .size(11.5),
-                            )
+                FormRow::new("脚本")
+                    .label_width(40.0)
+                    .align_right()
+                    .spacing(6.0)
+                    .show(ui, |ui| {
+                        let id = Id::new(("takt_cmd_lua_path", draft.id.as_str()));
+                        let width = (ui.available_width() - 32.0).max(24.0);
+                        TextField::new(id, &mut draft.body)
+                            .width(width)
+                            .hint("scripts/batch_flash.lua")
                             .font(egui::FontId::monospace(11.5))
-                            .text_color(TEXT_PRIMARY),
-                    );
-                    if icon_btn(
-                        ui,
-                        Vec2::new(26.0, 24.0),
-                        false,
-                        TEXT_MUTED,
-                        COLOR_CYAN,
-                        paint_folder,
-                    )
-                    .on_hover_text("浏览 Lua 脚本...")
-                    .clicked()
-                    {
-                        draft.spawn_lua_picker(ui.ctx().clone());
-                    }
-                });
+                            .hint_size(11.5)
+                            .hint_color(HINT_COLOR)
+                            .margin(Margin::symmetric(7, 4))
+                            .show(ui);
+                        if icon_btn(
+                            ui,
+                            Vec2::new(26.0, 24.0),
+                            false,
+                            TEXT_MUTED,
+                            COLOR_CYAN,
+                            paint_folder,
+                        )
+                        .on_hover_text("浏览 Lua 脚本...")
+                        .clicked()
+                        {
+                            draft.spawn_lua_picker(ui.ctx().clone());
+                        }
+                    });
             } else {
                 multiline_editor_row(
                     ui,
@@ -518,24 +499,21 @@ fn editor_row(
     value: &mut String,
     hint: &str,
 ) -> egui::Response {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.add_sized(
-            Vec2::new(40.0, 24.0),
-            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
-        );
-        let id = Id::new(("takt_cmd_ed", id_salt, draft_id));
-        let focused = ui.ctx().memory(|m| m.has_focus(id));
-        let edit = TextEdit::singleline(value)
-            .id(id)
-            .frame(input_frame(BG_CANVAS, focused, 4, Margin::symmetric(7, 4)))
-            .desired_width(ui.available_width())
-            .hint_text(RichText::new(hint).color(HINT_COLOR).size(11.5))
-            .font(egui::FontId::monospace(11.5))
-            .text_color(TEXT_PRIMARY);
-        ui.add(edit)
-    })
-    .inner
+    FormRow::new(label)
+        .label_width(40.0)
+        .align_right()
+        .spacing(6.0)
+        .show(ui, |ui| {
+            let id = Id::new(("takt_cmd_ed", id_salt, draft_id));
+            TextField::new(id, value)
+                .width(ui.available_width())
+                .hint(hint)
+                .font(egui::FontId::monospace(11.5))
+                .hint_size(11.5)
+                .hint_color(HINT_COLOR)
+                .margin(Margin::symmetric(7, 4))
+                .show(ui)
+        })
 }
 
 fn show_rz_files_section(ui: &mut egui::Ui, draft: &mut CmdEditorDraft) {

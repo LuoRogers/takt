@@ -1,5 +1,6 @@
 pub mod app;
 pub mod commands;
+pub mod file_picker;
 pub mod icons;
 pub mod session_actions;
 pub mod terminal;

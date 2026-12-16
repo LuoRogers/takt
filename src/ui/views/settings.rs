@@ -3,13 +3,14 @@ use std::sync::mpsc;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, Slider, Stroke, TextEdit, Vec2,
+    RichText, ScrollArea, Sense, Slider, Stroke, Vec2,
 };
 
 use crate::config::{
     AppConfig, ConnectionConfig, CursorStyle, FirmwareLockInfo, GridConfig, TerminalConfig,
     TransferConfig,
 };
+use crate::ui::file_picker::{FilePicker, PickResult};
 use crate::ui::icons::{
     icon_btn, paint_cross, paint_eye, paint_folder, paint_grid, paint_keyboard, paint_sliders,
     paint_terminal_badge, paint_transfer,
@@ -18,7 +19,9 @@ use crate::ui::theme::{
     BG_BAR, BG_CANVAS, BG_HOVER, BORDER_SUBTLE, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
     TEXT_MUTED, TEXT_PRIMARY,
 };
-use crate::ui::widgets::{ghost_btn, hairline_h, input_frame, primary_btn, toggle_switch};
+use crate::ui::widgets::{
+    FormRow, TextField, field_width, ghost_btn, hairline_h, primary_btn, toggle_switch,
+};
 use crate::zmodem::util::compute_short_sha256;
 
 const SECTION_TEXT: Color32 = Color32::from_rgb(0x6E, 0x76, 0x81);
@@ -131,7 +134,8 @@ pub struct ConfigDraft {
     pub batch_firmware: String,
     pub batch_lock_enabled: bool,
     pub error: Option<String>,
-    picker_rx: Option<(PickerTarget, mpsc::Receiver<Option<PathBuf>>)>,
+    picker_target: Option<PickerTarget>,
+    picker: FilePicker,
 }
 
 impl ConfigDraft {
@@ -160,7 +164,8 @@ impl ConfigDraft {
             batch_firmware: cfg.transfer.batch_firmware.clone(),
             batch_lock_enabled: cfg.transfer.batch_lock_enabled,
             error: None,
-            picker_rx: None,
+            picker_target: None,
+            picker: FilePicker::new(),
         }
     }
 
@@ -194,51 +199,41 @@ impl ConfigDraft {
     }
 
     fn poll_picker(&mut self) {
-        let Some((target, rx)) = &self.picker_rx else {
+        let Some(result) = self.picker.poll() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(Some(path)) => {
-                let text = path.to_string_lossy().to_string();
-                match target {
-                    PickerTarget::DownloadDir => self.sz_download_dir = text,
-                    PickerTarget::BatchFirmware => self.batch_firmware = text,
-                    PickerTarget::LoginScript => self.login_script = text,
-                    PickerTarget::IdentityFile => self.identity_file = text,
-                }
-                self.picker_rx = None;
+        let Some(target) = self.picker_target.take() else {
+            return;
+        };
+        if let PickResult::Picked(paths) = result
+            && let Some(path) = paths.into_iter().next()
+        {
+            let text = path.to_string_lossy().to_string();
+            match target {
+                PickerTarget::DownloadDir => self.sz_download_dir = text,
+                PickerTarget::BatchFirmware => self.batch_firmware = text,
+                PickerTarget::LoginScript => self.login_script = text,
+                PickerTarget::IdentityFile => self.identity_file = text,
             }
-            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.picker_rx = None,
-            Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 
     fn spawn_dir_picker(&mut self, ctx: egui::Context) {
-        if self.picker_rx.is_some() {
+        if self.picker.is_pending() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.picker_rx = Some((PickerTarget::DownloadDir, rx));
-        std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new().pick_folder();
-            if tx.send(picked).is_ok() {
-                ctx.request_repaint();
-            }
-        });
+        if self.picker.pick_folder(&ctx) {
+            self.picker_target = Some(PickerTarget::DownloadDir);
+        }
     }
 
     fn spawn_file_picker(&mut self, target: PickerTarget, ctx: egui::Context) {
-        if self.picker_rx.is_some() {
+        if self.picker.is_pending() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.picker_rx = Some((target, rx));
-        std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new().pick_file();
-            if tx.send(picked).is_ok() {
-                ctx.request_repaint();
-            }
-        });
+        if self.picker.pick_file(&ctx) {
+            self.picker_target = Some(target);
+        }
     }
 
     fn build(&self) -> Result<AppConfig, String> {
@@ -311,14 +306,14 @@ pub fn show_settings_view(
 ) -> SettingsOutcome {
     draft.poll_picker();
 
-    if draft.picker_rx.is_none()
+    if !draft.picker.is_pending()
         && ui
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
     {
         return SettingsOutcome::Close;
     }
-    let save_shortcut = draft.picker_rx.is_none()
+    let save_shortcut = !draft.picker.is_pending()
         && ui
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Enter));
@@ -821,23 +816,10 @@ fn field_error(ui: &mut egui::Ui, message: &str) {
 }
 
 fn field_row<R>(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    if ui.available_width() < 350.0 {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
-            ui.label(RichText::new(label).color(TEXT_MUTED).size(12.0));
-            ui.horizontal(body).inner
-        })
-        .inner
-    } else {
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                Vec2::new(96.0, 26.0),
-                egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
-            );
-            body(ui)
-        })
-        .inner
-    }
+    FormRow::new(label)
+        .align_right()
+        .stack_below(350.0)
+        .show(ui, body)
 }
 
 fn cursor_style_segmented(ui: &mut egui::Ui, style: &mut CursorStyle) {
@@ -922,41 +904,32 @@ fn slider_row_u64(
     });
 }
 
-fn input_box(
+fn settings_field(
     ui: &mut egui::Ui,
     id_salt: &str,
-    width: f32,
     value: &mut String,
     hint: &str,
     password: bool,
-) {
+) -> egui::Response {
     let id = Id::new(("takt_cfg_input", id_salt));
-    let focused = ui.ctx().memory(|m| m.has_focus(id));
-    input_frame(BG_CANVAS, focused, 4, Margin::symmetric(8, 5)).show(ui, |ui| {
-        let edit = TextEdit::singleline(value)
-            .id(id)
-            .password(password)
-            .frame(Frame::NONE)
-            .desired_width(width)
-            .min_size(Vec2::ZERO)
-            .hint_text(RichText::new(hint).color(SECTION_TEXT).size(12.0))
-            .font(egui::FontId::monospace(12.0))
-            .text_color(TEXT_PRIMARY);
-        ui.add(edit);
-    });
+    TextField::new(id, value)
+        .width(field_width(ui))
+        .hint(hint)
+        .password(password)
+        .hint_size(12.0)
+        .hint_color(SECTION_TEXT)
+        .show(ui)
 }
 
 fn text_row(ui: &mut egui::Ui, label: &str, id_salt: &str, value: &mut String, hint: &str) {
     field_row(ui, label, |ui| {
-        let w = (ui.available_width() - 16.0).max(0.0);
-        input_box(ui, id_salt, w, value, hint, false);
+        settings_field(ui, id_salt, value, hint, false);
     });
 }
 
 fn password_row(ui: &mut egui::Ui, value: &mut String, show: &mut bool) {
     field_row(ui, "默认密码", |ui| {
-        let w = (ui.available_width() - 44.0 - ui.spacing().item_spacing.x).max(0.0);
-        input_box(ui, "password", w, value, "SSH 密码", !*show);
+        settings_field(ui, "password", value, "SSH 密码", !*show);
         let tip = if *show {
             "隐藏密码"
         } else {
@@ -981,8 +954,7 @@ fn password_row(ui: &mut egui::Ui, value: &mut String, show: &mut bool) {
 fn path_row(ui: &mut egui::Ui, label: &str, id_salt: &str, value: &mut String, hint: &str) -> bool {
     let mut browse = false;
     field_row(ui, label, |ui| {
-        let w = (ui.available_width() - 44.0 - ui.spacing().item_spacing.x).max(0.0);
-        input_box(ui, id_salt, w, value, hint, false);
+        settings_field(ui, id_salt, value, hint, false);
         if icon_btn(
             ui,
             Vec2::new(28.0, 26.0),

@@ -1,12 +1,14 @@
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Pos2, Rect,
-    RichText, Sense, Shadow, Stroke, StrokeKind, Vec2,
+    self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect,
+    RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
 use crate::ui::theme::{
     BG_BAR, BG_CANVAS, BG_HOVER, BORDER_FOCUS, BORDER_INPUT, BORDER_POPOVER, BORDER_SUBTLE,
     SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY,
 };
+
+pub const FIELD_TRAILING_WIDTH: f32 = 36.0;
 
 pub fn popover_frame(margin: i8) -> Frame {
     Frame::NONE
@@ -29,6 +31,175 @@ pub fn input_frame(bg: Color32, focused: bool, radius: u8, margin: Margin) -> Fr
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(radius))
         .inner_margin(margin)
+}
+
+/// Width left for an input after reserving a shared trailing accessory column.
+pub fn field_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width() - FIELD_TRAILING_WIDTH).max(80.0)
+}
+
+/// A label + body row shared by settings, command and connection forms.
+pub struct FormRow<'a> {
+    label: &'a str,
+    label_width: f32,
+    right_align: bool,
+    stack_below: Option<f32>,
+    spacing: f32,
+}
+
+impl<'a> FormRow<'a> {
+    pub fn new(label: &'a str) -> Self {
+        Self {
+            label,
+            label_width: 96.0,
+            right_align: false,
+            stack_below: None,
+            spacing: 8.0,
+        }
+    }
+
+    pub fn label_width(mut self, width: f32) -> Self {
+        self.label_width = width;
+        self
+    }
+
+    pub fn align_right(mut self) -> Self {
+        self.right_align = true;
+        self
+    }
+
+    pub fn stack_below(mut self, width: f32) -> Self {
+        self.stack_below = Some(width);
+        self
+    }
+
+    pub fn spacing(mut self, spacing: f32) -> Self {
+        self.spacing = spacing;
+        self
+    }
+
+    pub fn show<R>(self, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        let stacked = self
+            .stack_below
+            .is_some_and(|threshold| ui.available_width() < threshold);
+        if stacked {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.label(RichText::new(self.label).color(TEXT_MUTED).size(12.0));
+                ui.horizontal(add).inner
+            })
+            .inner
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = self.spacing;
+                let label = RichText::new(self.label).color(TEXT_MUTED).size(12.0);
+                if self.right_align {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(self.label_width, 26.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.label(label);
+                        },
+                    );
+                } else {
+                    ui.add_sized(Vec2::new(self.label_width, 26.0), egui::Label::new(label));
+                }
+                add(ui)
+            })
+            .inner
+        }
+    }
+}
+
+/// Single-line charcoal input. `width` is the outer width including the frame
+/// margin, so callers can align fields that have trailing accessory buttons.
+pub struct TextField<'a> {
+    id: Id,
+    value: &'a mut String,
+    hint: &'a str,
+    width: f32,
+    password: bool,
+    font: egui::FontId,
+    hint_size: f32,
+    hint_color: Color32,
+    margin: Margin,
+}
+
+impl<'a> TextField<'a> {
+    pub fn new(id: Id, value: &'a mut String) -> Self {
+        Self {
+            id,
+            value,
+            hint: "",
+            width: 200.0,
+            password: false,
+            font: egui::FontId::monospace(12.0),
+            hint_size: 12.0,
+            hint_color: TEXT_MUTED,
+            margin: Margin::symmetric(8, 5),
+        }
+    }
+
+    pub fn hint(mut self, hint: &'a str) -> Self {
+        self.hint = hint;
+        self
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub fn password(mut self, password: bool) -> Self {
+        self.password = password;
+        self
+    }
+
+    pub fn font(mut self, font: egui::FontId) -> Self {
+        self.font = font;
+        self
+    }
+
+    pub fn hint_size(mut self, size: f32) -> Self {
+        self.hint_size = size;
+        self
+    }
+
+    pub fn hint_color(mut self, color: Color32) -> Self {
+        self.hint_color = color;
+        self
+    }
+
+    pub fn margin(mut self, margin: Margin) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    pub fn show(self, ui: &mut egui::Ui) -> egui::Response {
+        let focused = ui.ctx().memory(|m| m.has_focus(self.id));
+        let frame = input_frame(BG_CANVAS, focused, 4, self.margin);
+        let inner_width = (self.width - frame.total_margin().sum().x).max(0.0);
+        frame
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::singleline(self.value)
+                        .id(self.id)
+                        .password(self.password)
+                        .frame(Frame::NONE)
+                        .margin(Margin::ZERO)
+                        .desired_width(inner_width)
+                        .min_size(Vec2::ZERO)
+                        .hint_text(
+                            RichText::new(self.hint)
+                                .color(self.hint_color)
+                                .size(self.hint_size),
+                        )
+                        .font(self.font)
+                        .text_color(TEXT_PRIMARY),
+                )
+            })
+            .inner
+    }
 }
 
 pub fn hairline_h(ui: &mut egui::Ui) {
@@ -97,6 +268,25 @@ pub fn ghost_btn(
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(5))
+            .min_size(Vec2::from(min_size)),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Neutral charcoal text button with caller-selected text color/size.
+pub fn flat_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    fg: Color32,
+    bg: Color32,
+    size: f32,
+    min_size: [f32; 2],
+) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(label).color(fg).size(size))
+            .fill(bg)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(4))
             .min_size(Vec2::from(min_size)),
     )
     .on_hover_cursor(CursorIcon::PointingHand)

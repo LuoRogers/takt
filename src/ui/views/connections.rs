@@ -1,29 +1,23 @@
-use std::path::PathBuf;
-use std::sync::mpsc;
-
 use eframe::egui::{
     self, Align, Color32, CursorIcon, Frame, Id, Key, Layout, Margin, RichText, ScrollArea, Stroke,
-    TextEdit, Vec2,
+    Vec2,
 };
 
 use crate::config::{ConnectionConfig, resolve_target};
 use crate::connections::SavedConnection;
+use crate::ui::file_picker::{FilePicker, PickResult};
 use crate::ui::icons::{icon_btn, paint_cross, paint_eye, paint_folder};
 use crate::ui::theme::{
-    BG_CANVAS, BORDER_POPOVER, COLOR_CYAN, COLOR_ERROR, DANGER_BG, SURFACE_ELEVATED, TEXT_MUTED,
-    TEXT_PRIMARY,
+    BORDER_POPOVER, COLOR_CYAN, COLOR_ERROR, DANGER_BG, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY,
 };
-use crate::ui::widgets::{ghost_btn, hairline_h, input_frame, primary_btn};
+use crate::ui::widgets::{FormRow, TextField, field_width, ghost_btn, hairline_h, primary_btn};
 
 const HINT_COLOR: Color32 = Color32::from_rgb(0x5C, 0x63, 0x70);
-const FIELD_TRAILING_WIDTH: f32 = 36.0;
 
 enum PickerKind {
     IdentityFile,
     LoginScript,
 }
-
-type PickerSlot = (PickerKind, mpsc::Receiver<Option<PathBuf>>);
 
 #[derive(PartialEq)]
 struct DraftSnapshot {
@@ -51,7 +45,8 @@ pub struct ConnectionDraft {
     confirm_discard: bool,
     focus_name_next: bool,
     baseline: DraftSnapshot,
-    picker: Option<PickerSlot>,
+    picker: Option<PickerKind>,
+    file_picker: FilePicker,
 }
 
 impl ConnectionDraft {
@@ -80,6 +75,7 @@ impl ConnectionDraft {
                 login_script: defaults.login_script.trim().to_string(),
             },
             picker: None,
+            file_picker: FilePicker::new(),
         };
         draft.baseline = draft.snapshot();
         draft
@@ -168,42 +164,34 @@ impl ConnectionDraft {
     }
 
     fn poll_picker(&mut self) {
-        let Some((kind, rx)) = &self.picker else {
+        let Some(result) = self.file_picker.poll() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(Some(path)) => {
-                let text = path.to_string_lossy().to_string();
-                match kind {
-                    PickerKind::IdentityFile => self.identity_file = text,
-                    PickerKind::LoginScript => self.login_script = text,
-                }
-                self.picker = None;
+        let Some(kind) = self.picker.take() else {
+            return;
+        };
+        if let PickResult::Picked(paths) = result
+            && let Some(path) = paths.into_iter().next()
+        {
+            let text = path.to_string_lossy().to_string();
+            match kind {
+                PickerKind::IdentityFile => self.identity_file = text,
+                PickerKind::LoginScript => self.login_script = text,
             }
-            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.picker = None,
-            Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 
     fn spawn_picker(&mut self, kind: PickerKind, ctx: egui::Context) {
-        if self.picker.is_some() {
+        if self.picker.is_some() || self.file_picker.is_pending() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let lua_only = matches!(kind, PickerKind::LoginScript);
-        self.picker = Some((kind, rx));
-        std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new();
-            let dialog = if lua_only {
-                dialog.add_filter("Lua 脚本", &["lua"])
-            } else {
-                dialog
-            };
-            let picked = dialog.pick_file();
-            if tx.send(picked).is_ok() {
-                ctx.request_repaint();
-            }
-        });
+        let started = match kind {
+            PickerKind::IdentityFile => self.file_picker.pick_file(&ctx),
+            PickerKind::LoginScript => self.file_picker.pick_lua_script(&ctx),
+        };
+        if started {
+            self.picker = Some(kind);
+        }
     }
 
     fn build(
@@ -360,12 +348,10 @@ pub fn show_connection_view(
                                 );
                                 hairline_h(ui);
 
-                                let name_resp = form_row(ui, "名称", |ui| {
-                                    let width = field_width(ui);
-                                    input_field(
+                                let name_resp = connection_row(ui, "名称", |ui| {
+                                    connection_field(
                                         ui,
                                         "name",
-                                        width,
                                         &mut draft.name,
                                         "CBOX / EBOX-1F",
                                         false,
@@ -375,23 +361,19 @@ pub fn show_connection_view(
                                     draft.focus_name_next = false;
                                     name_resp.request_focus();
                                 }
-                                form_row(ui, "地址", |ui| {
-                                    let width = field_width(ui);
-                                    input_field(
+                                connection_row(ui, "地址", |ui| {
+                                    connection_field(
                                         ui,
                                         "host",
-                                        width,
                                         &mut draft.host,
                                         "192.168.10.25 / 短码",
                                         false,
                                     );
                                 });
-                                form_row(ui, "端口", |ui| {
-                                    let width = field_width(ui);
-                                    input_field(
+                                connection_row(ui, "端口", |ui| {
+                                    connection_field(
                                         ui,
                                         "port",
-                                        width,
                                         &mut draft.port_text,
                                         &port_hint,
                                         false,
@@ -416,12 +398,10 @@ pub fn show_connection_view(
                                     );
                                 });
 
-                                form_row(ui, "用户名", |ui| {
-                                    let width = field_width(ui);
-                                    input_field(
+                                connection_row(ui, "用户名", |ui| {
+                                    connection_field(
                                         ui,
                                         "username",
-                                        width,
                                         &mut draft.username,
                                         &username_hint,
                                         false,
@@ -429,12 +409,10 @@ pub fn show_connection_view(
                                 });
                                 let masked = !draft.show_password;
                                 let mut toggle_password = false;
-                                form_row(ui, "密码", |ui| {
-                                    let width = field_width(ui);
-                                    input_field(
+                                connection_row(ui, "密码", |ui| {
+                                    connection_field(
                                         ui,
                                         "password",
-                                        width,
                                         &mut draft.password,
                                         "SSH 密码（可为空）",
                                         masked,
@@ -461,12 +439,10 @@ pub fn show_connection_view(
                                 if toggle_password {
                                     draft.show_password = !draft.show_password;
                                 }
-                                form_row(ui, "私钥文件", |ui| {
-                                    let width = field_width(ui);
-                                    input_field(
+                                connection_row(ui, "私钥文件", |ui| {
+                                    connection_field(
                                         ui,
                                         "identity_file",
-                                        width,
                                         &mut draft.identity_file,
                                         &identity_hint,
                                         false,
@@ -485,12 +461,10 @@ pub fn show_connection_view(
                                         pick_identity = true;
                                     }
                                 });
-                                form_row(ui, "登录脚本", |ui| {
-                                    let width = field_width(ui);
-                                    input_field(
+                                connection_row(ui, "登录脚本", |ui| {
+                                    connection_field(
                                         ui,
                                         "login_script",
-                                        width,
                                         &mut draft.login_script,
                                         &login_hint,
                                         false,
@@ -606,53 +580,29 @@ pub fn show_connection_view(
     outcome
 }
 
-fn form_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.allocate_ui_with_layout(
-            Vec2::new(72.0, 26.0),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                ui.label(RichText::new(label).color(TEXT_MUTED).size(12.0));
-            },
-        );
-        add(ui)
-    })
-    .inner
+fn connection_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    FormRow::new(label)
+        .label_width(72.0)
+        .align_right()
+        .show(ui, add)
 }
 
-fn field_width(ui: &egui::Ui) -> f32 {
-    (ui.available_width() - FIELD_TRAILING_WIDTH).max(80.0)
-}
-
-fn input_field(
+fn connection_field(
     ui: &mut egui::Ui,
     id_salt: &str,
-    width: f32,
     value: &mut String,
     hint: &str,
     password: bool,
 ) -> egui::Response {
-    let id = Id::new(("takt_saved_connection_field", id_salt));
-    let focused = ui.ctx().memory(|m| m.has_focus(id));
-    let frame = input_frame(BG_CANVAS, focused, 4, Margin::symmetric(8, 5));
-    let inner_width = (width - frame.total_margin().sum().x).max(0.0);
-    frame
-        .show(ui, |ui| {
-            ui.add(
-                TextEdit::singleline(value)
-                    .id(id)
-                    .password(password)
-                    .frame(Frame::NONE)
-                    .margin(Margin::ZERO)
-                    .desired_width(inner_width)
-                    .min_size(Vec2::ZERO)
-                    .hint_text(RichText::new(hint).color(HINT_COLOR).size(11.5))
-                    .font(egui::FontId::proportional(12.5))
-                    .text_color(TEXT_PRIMARY),
-            )
-        })
-        .inner
+    let width = field_width(ui);
+    TextField::new(Id::new(("takt_saved_connection_field", id_salt)), value)
+        .width(width)
+        .hint(hint)
+        .password(password)
+        .font(egui::FontId::proportional(12.5))
+        .hint_size(11.5)
+        .hint_color(HINT_COLOR)
+        .show(ui)
 }
 
 #[cfg(test)]
