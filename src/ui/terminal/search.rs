@@ -8,17 +8,15 @@ use eframe::egui::{
     Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
-use super::codec::BG_CANVAS;
 use crate::ssh::session::{SshSessionHandle, lock_term};
 use crate::ui::icons::{
     icon_btn, paint_arrow_down, paint_chevron_down, paint_chevron_up, paint_cross, paint_search,
 };
-use crate::ui::widgets::{
-    BORDER_FOCUS, BORDER_POPOVER, SURFACE_ELEVATED, input_frame, popover_frame,
+use crate::ui::theme::{
+    BG_CANVAS, BG_HOVER, BORDER_FOCUS, BORDER_POPOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR,
+    COLOR_IDLE, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY,
 };
-use crate::ui::window::top_bar::{
-    BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, TEXT_MUTED, TEXT_PRIMARY,
-};
+use crate::ui::widgets::{input_frame, popover_frame};
 
 const BAR_WIDTH: f32 = 350.0;
 

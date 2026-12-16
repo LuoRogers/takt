@@ -12,21 +12,13 @@ use crate::ui::icons::{
     paint_chevron_up, paint_clock, paint_cross, paint_dots_h, paint_grid, paint_plus,
     paint_sidebar, paint_sliders, paint_terminal_badge,
 };
-use crate::ui::terminal::BG_CANVAS;
-use crate::ui::widgets::{
-    BORDER_SUBTLE, DANGER_BG, hairline_h, hairline_v, input_frame, menu_item, popover_frame,
-    pulse_alpha,
+use crate::ui::theme::{
+    BG_BAR, BG_CANVAS, BG_HOVER, BORDER_SUBTLE, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR,
+    COLOR_IDLE, COLOR_ONLINE, DANGER_BG, TEXT_MUTED, TEXT_PRIMARY,
 };
-
-pub const BG_BAR: Color32 = Color32::from_rgb(0x18, 0x1B, 0x20);
-pub const BG_HOVER: Color32 = Color32::from_rgb(0x23, 0x28, 0x30);
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE6, 0xED, 0xF3);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x7D, 0x85, 0x90);
-pub const COLOR_ONLINE: Color32 = Color32::from_rgb(0x4E, 0xC9, 0x94);
-pub const COLOR_CONNECTING: Color32 = Color32::from_rgb(0xE5, 0xB5, 0x67);
-pub const COLOR_ERROR: Color32 = Color32::from_rgb(0xE0, 0x6C, 0x75);
-pub const COLOR_CYAN: Color32 = Color32::from_rgb(0x61, 0xAF, 0xEF);
-pub const COLOR_IDLE: Color32 = Color32::from_rgb(0x5C, 0x63, 0x70);
+use crate::ui::widgets::{
+    hairline_h, hairline_v, input_frame, menu_item, popover_frame, pulse_alpha,
+};
 
 const TOP_BAR_HEIGHT: f32 = 38.0;
 

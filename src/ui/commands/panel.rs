@@ -11,14 +11,11 @@ use crate::ui::icons::{
     icon_btn, paint_broadcast, paint_chevron_down, paint_chevron_up, paint_cross, paint_dots_h,
     paint_plus, paint_search, paint_star,
 };
-use crate::ui::terminal::BG_CANVAS;
-use crate::ui::widgets::{
-    BORDER_INPUT, BORDER_SUBTLE, hairline_h, input_frame, menu_item, pulse_alpha,
+use crate::ui::theme::{
+    BG_BAR, BG_CANVAS, BG_HOVER, BORDER_INPUT, BORDER_SUBTLE, COLOR_CONNECTING, COLOR_CYAN,
+    COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
-use crate::ui::window::top_bar::{
-    BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
-    TEXT_MUTED, TEXT_PRIMARY,
-};
+use crate::ui::widgets::{hairline_h, input_frame, menu_item, pulse_alpha};
 
 const DRAWER_DEFAULT_WIDTH: f32 = 288.0;
 const ROW_HEIGHT: f32 = 31.0;

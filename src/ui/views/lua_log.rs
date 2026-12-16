@@ -4,12 +4,11 @@ use eframe::egui::{
 
 use crate::lua::runner::{LuaLogEntry, LuaLogLevel, LuaUiState};
 use crate::ui::icons::{icon_btn, paint_cross};
-use crate::ui::terminal::BG_CANVAS;
-use crate::ui::widgets::{BORDER_SUBTLE, ghost_btn, hairline_h, pulse_alpha};
-use crate::ui::window::top_bar::{
-    BG_BAR, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE, TEXT_MUTED,
-    TEXT_PRIMARY,
+use crate::ui::theme::{
+    BG_BAR, BG_CANVAS, BORDER_SUBTLE, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE,
+    COLOR_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
+use crate::ui::widgets::{ghost_btn, hairline_h, pulse_alpha};
 
 pub enum LuaLogAction {
     None,

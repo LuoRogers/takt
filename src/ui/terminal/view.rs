@@ -13,8 +13,8 @@ use super::search::{
 };
 use crate::config::{CursorStyle, TerminalConfig};
 use crate::ssh::session::{SshSessionHandle, lock_term};
+use crate::ui::theme::{COLOR_ERROR, TEXT_MUTED, TEXT_PRIMARY};
 use crate::ui::widgets::menu_item;
-use crate::ui::window::top_bar::{COLOR_ERROR, TEXT_MUTED, TEXT_PRIMARY};
 
 const PADDING_X: f32 = 12.0;
 const PADDING_Y: f32 = 10.0;

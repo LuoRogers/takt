@@ -8,13 +8,12 @@ use eframe::egui::{
 
 use crate::commands::{Action, CommandItem, next_command_id};
 use crate::ui::icons::{icon_btn, paint_cross, paint_folder};
-use crate::ui::terminal::BG_CANVAS;
-use crate::ui::widgets::{
-    BORDER_INPUT, BORDER_POPOVER, DANGER_BG, SURFACE_ELEVATED, ghost_btn, hairline_h, input_frame,
-    primary_btn, segmented_two, toggle_switch,
+use crate::ui::theme::{
+    BG_BAR, BG_CANVAS, BG_HOVER, BORDER_INPUT, BORDER_POPOVER, COLOR_CYAN, COLOR_ERROR,
+    COLOR_ONLINE, DANGER_BG, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY,
 };
-use crate::ui::window::top_bar::{
-    BG_BAR, BG_HOVER, COLOR_CYAN, COLOR_ERROR, COLOR_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
+use crate::ui::widgets::{
+    ghost_btn, hairline_h, input_frame, primary_btn, segmented_two, toggle_switch,
 };
 
 const HINT_COLOR: Color32 = Color32::from_rgb(0x5C, 0x63, 0x70);

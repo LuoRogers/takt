@@ -1,7 +1,8 @@
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
 use eframe::egui::{Color32, Key, Modifiers};
 
-pub const BG_CANVAS: Color32 = Color32::from_rgb(0x11, 0x13, 0x17);
+use crate::ui::theme::BG_CANVAS;
+
 pub const FG_DEFAULT: Color32 = Color32::from_rgb(0xD8, 0xDE, 0xE9);
 pub const SELECTION_BG: Color32 = Color32::from_rgb(0x26, 0x4F, 0x78);
 pub const CURSOR_BG: Color32 = Color32::from_rgb(0xD8, 0xDE, 0xE9);

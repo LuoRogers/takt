@@ -3,10 +3,11 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
-use super::codec::{BG_CANVAS, CURSOR_BG, SELECTION_BG, dim_color, resolve_color};
+use super::codec::{CURSOR_BG, SELECTION_BG, dim_color, resolve_color};
 use super::search::{SEARCH_ACTIVE_BG, SEARCH_MATCH_BG, TermSearchState};
 use crate::config::CursorStyle;
 use crate::ssh::session::{SshSessionHandle, lock_term};
+use crate::ui::theme::BG_CANVAS;
 
 pub(crate) struct RenderCell {
     col: usize,

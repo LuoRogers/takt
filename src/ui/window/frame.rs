@@ -3,7 +3,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, Vec2, ViewportCommand,
 };
 
-use super::top_bar::{BG_HOVER, TEXT_MUTED, TEXT_PRIMARY};
+use crate::ui::theme::{BG_HOVER, TEXT_MUTED, TEXT_PRIMARY};
 
 const EDGE_THICKNESS: f32 = 5.0;
 const CORNER_SIZE: f32 = 10.0;

@@ -20,7 +20,7 @@ use crate::ssh::session::{ConnectParams, SessionState};
 use crate::ssh::transport::set_repaint_interval_ms;
 use crate::ui::commands::{CmdPanelAction, CmdPanelState, show_cmd_panel};
 use crate::ui::session_actions::{DispatchResult, TabSession, dispatch_command, poll_all_tabs};
-use crate::ui::terminal::BG_CANVAS;
+use crate::ui::theme::BG_CANVAS;
 use crate::ui::views::connections::{ConnectionDraft, ConnectionViewOutcome, show_connection_view};
 use crate::ui::views::grid::{GRID_PAGE_SIZE, GridAction, ViewMode, paginate_grid, show_grid_view};
 use crate::ui::views::lua_log::{LuaLogAction, show_lua_log_panel};
@@ -30,7 +30,6 @@ use crate::ui::views::settings::{
 use crate::ui::views::welcome::{WelcomeAction, show_welcome_view};
 use crate::ui::window::frame::{handle_window_resize, paint_window_border};
 use crate::ui::window::status_bar::{StatusBarAction, show_status_bar};
-pub use crate::ui::window::top_bar::{BG_BAR, BG_HOVER};
 use crate::ui::window::top_bar::{TabVisual, TopBarAction, show_top_bar};
 
 const TOAST_DURATION: Duration = Duration::from_millis(1500);

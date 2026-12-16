@@ -18,8 +18,8 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Stroke,
 use crate::commands::{COMMANDS_FILE_NAME, load_or_init as load_or_init_commands};
 use crate::config::{AppConfig, CONFIG_FILE_NAME, load_or_init};
 use crate::connections::{CONNECTIONS_FILE_NAME, load_or_init as load_or_init_connections};
-use crate::ui::app::{BG_BAR, BG_HOVER, TaktApp};
-use crate::ui::terminal::BG_CANVAS;
+use crate::ui::app::TaktApp;
+use crate::ui::theme::{BG_BAR, BG_CANVAS, BG_HOVER};
 
 fn main() -> eframe::Result {
     ensure_portable_cwd();

@@ -14,13 +14,11 @@ use crate::ui::icons::{
     icon_btn, paint_cross, paint_eye, paint_folder, paint_grid, paint_keyboard, paint_sliders,
     paint_terminal_badge, paint_transfer,
 };
-use crate::ui::terminal::BG_CANVAS;
-use crate::ui::widgets::{
-    BORDER_SUBTLE, ghost_btn, hairline_h, input_frame, primary_btn, toggle_switch,
+use crate::ui::theme::{
+    BG_BAR, BG_CANVAS, BG_HOVER, BORDER_SUBTLE, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
-use crate::ui::window::top_bar::{
-    BG_BAR, BG_HOVER, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
-};
+use crate::ui::widgets::{ghost_btn, hairline_h, input_frame, primary_btn, toggle_switch};
 use crate::zmodem::util::compute_short_sha256;
 
 const SECTION_TEXT: Color32 = Color32::from_rgb(0x6E, 0x76, 0x81);

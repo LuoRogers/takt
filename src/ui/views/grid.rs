@@ -7,12 +7,13 @@ use crate::config::{GridConfig, TerminalConfig};
 use crate::ssh::session::SessionState;
 use crate::ui::icons::{paint_cross, paint_expand, paint_plus};
 use crate::ui::session_actions::TabSession;
-use crate::ui::terminal::{BG_CANVAS, TerminalRenderOpts};
-use crate::ui::widgets::{BORDER_FOCUS, BORDER_SUBTLE, DANGER_BG, pulse_alpha};
-use crate::ui::window::top_bar::{
-    BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, TEXT_MUTED,
-    TEXT_PRIMARY, tab_dot_color,
+use crate::ui::terminal::TerminalRenderOpts;
+use crate::ui::theme::{
+    BG_BAR, BG_CANVAS, BG_HOVER, BORDER_FOCUS, BORDER_SUBTLE, COLOR_CONNECTING, COLOR_CYAN,
+    COLOR_ERROR, COLOR_IDLE, DANGER_BG, TEXT_MUTED, TEXT_PRIMARY,
 };
+use crate::ui::widgets::pulse_alpha;
+use crate::ui::window::top_bar::tab_dot_color;
 use crate::zmodem::bridge::{TransferDirection, TransferProgress};
 
 pub const GRID_PAGE_SIZE: usize = 9;

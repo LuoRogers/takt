@@ -3,15 +3,10 @@ use eframe::egui::{
     RichText, Sense, Shadow, Stroke, StrokeKind, Vec2,
 };
 
-use crate::ui::terminal::BG_CANVAS;
-use crate::ui::window::top_bar::{BG_BAR, BG_HOVER, TEXT_MUTED, TEXT_PRIMARY};
-
-pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x1C, 0x20, 0x27);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x22, 0x26, 0x2E);
-pub const BORDER_INPUT: Color32 = Color32::from_rgb(0x2B, 0x31, 0x3C);
-pub const BORDER_POPOVER: Color32 = Color32::from_rgb(0x30, 0x37, 0x44);
-pub const BORDER_FOCUS: Color32 = Color32::from_rgb(0x46, 0x86, 0xBA);
-pub const DANGER_BG: Color32 = Color32::from_rgb(0x3B, 0x1E, 0x22);
+use crate::ui::theme::{
+    BG_BAR, BG_CANVAS, BG_HOVER, BORDER_FOCUS, BORDER_INPUT, BORDER_POPOVER, BORDER_SUBTLE,
+    SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY,
+};
 
 pub fn popover_frame(margin: i8) -> Frame {
     Frame::NONE

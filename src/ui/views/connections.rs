@@ -9,11 +9,11 @@ use eframe::egui::{
 use crate::config::{ConnectionConfig, resolve_target};
 use crate::connections::SavedConnection;
 use crate::ui::icons::{icon_btn, paint_cross, paint_eye, paint_folder};
-use crate::ui::terminal::BG_CANVAS;
-use crate::ui::widgets::{
-    BORDER_POPOVER, DANGER_BG, SURFACE_ELEVATED, ghost_btn, hairline_h, input_frame, primary_btn,
+use crate::ui::theme::{
+    BG_CANVAS, BORDER_POPOVER, COLOR_CYAN, COLOR_ERROR, DANGER_BG, SURFACE_ELEVATED, TEXT_MUTED,
+    TEXT_PRIMARY,
 };
-use crate::ui::window::top_bar::{COLOR_CYAN, COLOR_ERROR, TEXT_MUTED, TEXT_PRIMARY};
+use crate::ui::widgets::{ghost_btn, hairline_h, input_frame, primary_btn};
 
 const HINT_COLOR: Color32 = Color32::from_rgb(0x5C, 0x63, 0x70);
 const FIELD_TRAILING_WIDTH: f32 = 36.0;

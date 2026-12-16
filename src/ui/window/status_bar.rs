@@ -3,16 +3,16 @@ use eframe::egui::{
     RichText, Stroke, StrokeKind, Vec2,
 };
 
-use super::top_bar::{
-    BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
-    TEXT_MUTED, TEXT_PRIMARY,
-};
 use crate::config::FirmwareLockInfo;
 use crate::ssh::session::{SessionSnapshot, SessionState};
 use crate::ui::icons::{
     icon_btn, paint_cross, paint_power, paint_record, paint_refresh, paint_stop_square,
 };
-use crate::ui::widgets::{BORDER_SUBTLE, DANGER_BG, badge_pill, hairline_v, pulse_alpha};
+use crate::ui::theme::{
+    BG_BAR, BG_HOVER, BORDER_SUBTLE, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE,
+    COLOR_ONLINE, DANGER_BG, TEXT_MUTED, TEXT_PRIMARY,
+};
+use crate::ui::widgets::{badge_pill, hairline_v, pulse_alpha};
 use crate::zmodem::bridge::{TransferDirection, TransferProgress};
 
 const STATUS_BAR_HEIGHT: f32 = 24.0;

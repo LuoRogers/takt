@@ -5,10 +5,10 @@ use eframe::egui::{
 use crate::config::{AppConfig, ConnectionConfig};
 use crate::connections::SavedConnection;
 use crate::ui::icons::{paint_arrow_right, paint_clock, paint_terminal_badge};
-use crate::ui::widgets::{ghost_btn, hairline_h, kbd_chip, menu_item};
-use crate::ui::window::top_bar::{
+use crate::ui::theme::{
     BG_BAR, BG_HOVER, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, TEXT_MUTED, TEXT_PRIMARY,
 };
+use crate::ui::widgets::{ghost_btn, hairline_h, kbd_chip, menu_item};
 
 pub enum WelcomeAction {
     None,
