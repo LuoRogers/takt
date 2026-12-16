@@ -455,3 +455,53 @@ pub fn pulse_alpha(ctx: &egui::Context, period_secs: f64) -> f32 {
     let phase = ((t / period_secs) * std::f64::consts::TAU).sin() as f32;
     0.45 + 0.55 * (phase * 0.5 + 0.5)
 }
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{self, CentralPanel, Id, Pos2, RawInput, Rect, Sense, Vec2};
+
+    use super::{FormRow, TextField, field_width};
+
+    #[test]
+    fn form_rows_align_fields_with_and_without_trailing_accessory() {
+        let ctx = egui::Context::default();
+        let mut plain = String::new();
+        let mut with_icon = String::new();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 220.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            CentralPanel::default().show(ui, |ui| {
+                ui.set_width(448.0);
+                FormRow::new("密码")
+                    .label_width(72.0)
+                    .align_right()
+                    .show(ui, |ui| {
+                        let width = field_width(ui);
+                        TextField::new(Id::new("takt_test_plain"), &mut plain)
+                            .width(width)
+                            .show(ui);
+                    });
+                FormRow::new("私钥文件")
+                    .label_width(72.0)
+                    .align_right()
+                    .show(ui, |ui| {
+                        let width = field_width(ui);
+                        TextField::new(Id::new("takt_test_with_icon"), &mut with_icon)
+                            .width(width)
+                            .show(ui);
+                        ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::hover());
+                    });
+            });
+        });
+        let plain = ctx
+            .read_response(Id::new("takt_test_plain"))
+            .expect("plain field response");
+        let trailing = ctx
+            .read_response(Id::new("takt_test_with_icon"))
+            .expect("trailing field response");
+        assert!((plain.rect.left() - trailing.rect.left()).abs() < 0.5);
+        assert!((plain.rect.right() - trailing.rect.right()).abs() < 0.5);
+    }
+}

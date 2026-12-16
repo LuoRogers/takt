@@ -29,8 +29,8 @@ use crate::ui::views::settings::{
 };
 use crate::ui::views::welcome::{WelcomeAction, show_welcome_view};
 use crate::ui::window::frame::{handle_window_resize, paint_window_border};
-use crate::ui::window::status_bar::{StatusBarAction, show_status_bar};
-use crate::ui::window::top_bar::{TabVisual, TopBarAction, show_top_bar};
+use crate::ui::window::status_bar::{StatusBarAction, StatusBarState, show_status_bar};
+use crate::ui::window::top_bar::{TabVisual, TopBarAction, TopBarState, show_top_bar};
 
 const TOAST_DURATION: Duration = Duration::from_millis(1500);
 
@@ -772,19 +772,21 @@ impl eframe::App for TaktApp {
             self.scroll_active_tab_next = false;
             let top_action = show_top_bar(
                 ui,
-                &self.config,
-                &mut self.target_input,
-                &mut self.focus_target_input_next,
-                &self.history,
-                &self.connections,
-                &tab_visuals,
-                self.view_mode == ViewMode::Grid,
-                grid_page_badge,
-                self.cmd_panel.open,
-                self.config_open,
-                &mut self.history_open,
-                &mut self.history_selected,
-                scroll_active_tab,
+                TopBarState {
+                    config: &self.config,
+                    target_input: &mut self.target_input,
+                    focus_target_input: &mut self.focus_target_input_next,
+                    history: &self.history,
+                    saved_connections: &self.connections,
+                    tabs: &tab_visuals,
+                    grid_mode: self.view_mode == ViewMode::Grid,
+                    grid_page: grid_page_badge,
+                    cmd_panel_open: self.cmd_panel.open,
+                    config_open: self.config_open,
+                    history_open: &mut self.history_open,
+                    history_selected: &mut self.history_selected,
+                    scroll_active_tab,
+                },
             );
             if self.connection_draft.is_none() {
                 match top_action {
@@ -927,23 +929,25 @@ impl eframe::App for TaktApp {
 
         match show_status_bar(
             ui,
-            &snapshot,
-            has_target,
-            term_size,
-            zoom_pct,
-            is_logging,
-            self.zen_mode,
-            self.cmd_panel.broadcast,
-            self.firmware_lock.info(),
-            lua_running,
-            pending_confirm.is_some(),
-            lua_has_logs,
-            lua_failed,
-            lua_stopped,
-            lua_log_open,
-            self.hover_preview.as_deref(),
-            effective_err,
-            toast_str,
+            StatusBarState {
+                snapshot: &snapshot,
+                has_target,
+                term_size,
+                zoom_pct,
+                is_logging,
+                zen_mode: self.zen_mode,
+                broadcast: self.cmd_panel.broadcast,
+                firmware_lock: self.firmware_lock.info(),
+                lua_running,
+                lua_waiting: pending_confirm.is_some(),
+                lua_has_logs,
+                lua_failed,
+                lua_stopped,
+                lua_log_open,
+                hover_preview: self.hover_preview.as_deref(),
+                local_error: effective_err,
+                toast: toast_str,
+            },
         ) {
             StatusBarAction::None => {}
             StatusBarAction::DismissError => {

@@ -15,14 +15,14 @@ src/
 ├── lua/        mod.rs · api.rs · runner.rs
 ├── zmodem/     mod.rs · bridge.rs · util.rs
 └── ui/
-    ├── mod.rs · app.rs · session_actions.rs · icons.rs · widgets.rs
-    ├── window/   mod.rs · top_bar.rs · status_bar.rs · frame.rs
+    ├── mod.rs · app.rs · session_actions.rs · icons.rs · widgets.rs · theme.rs · file_picker.rs
+    ├── window/   mod.rs · top_bar.rs · address_popup.rs · status_bar.rs · frame.rs
     ├── commands/ mod.rs · panel.rs · editor.rs
     ├── terminal/ mod.rs · view.rs · codec.rs · render.rs · search.rs
     └── views/    mod.rs · welcome.rs · grid.rs · settings.rs · lua_log.rs · connections.rs
 ```
 
-`ssh/mod.rs`、`lua/mod.rs`、`zmodem/mod.rs` 只声明领域子模块；`ui/terminal/mod.rs` 重导出 `BG_CANVAS` / `TerminalView` / `TerminalRenderOpts`，`ui/commands/mod.rs` 重导出 `show_cmd_panel` / `CmdPanelAction` / `CmdPanelState`，`ui/window/mod.rs` 与 `ui/views/mod.rs` 只声明子模块。
+`ssh/mod.rs`、`lua/mod.rs`、`zmodem/mod.rs` 只声明领域子模块；`ui/terminal/mod.rs` 重导出 `TerminalView` / `TerminalRenderOpts`，`ui/commands/mod.rs` 重导出 `show_cmd_panel` / `CmdPanelAction` / `CmdPanelState`，`ui/window/mod.rs` 与 `ui/views/mod.rs` 只声明子模块。共享色板独立在 `ui/theme.rs`，基础控件在 `ui/widgets.rs`，文件选择在 `ui/file_picker.rs`。
 
 ## 共享核心
 
@@ -63,28 +63,31 @@ src/
 ## UI
 
 ### `ui/`
-- `mod.rs`：UI 子模块声明（`app`、`window`、`commands`、`icons`、`session_actions`、`terminal`、`views`、`widgets`）。
-- `app.rs` 负责 `TaktApp` 主窗口、多标签/平铺/Zen 切换、快捷键与焦点协调、活动标签按需滚动、配置草稿及保存后热同步。连接历史保留显式账号，复制标签保留账号和端口。命令增删改排序与已保存连接的新建/编辑/删除都先写盘成功再提交内存，写失败保留编辑页；编辑器关闭/保存/删除成功后经 `focus_main_input` 把焦点还给终端或空闲页地址栏。地址栏选择、欢迎页点击或标签页右键“保存连接”复用 `start_connect`/连接草稿现有流程，不新增执行器；`draft_for_tab_connection` 对未保存标签预填主机、实际端口、用户名，其余字段拷贝全局默认，对来自已保存连接的标签优先打开原条目编辑；`delete_saved_connection` 处理右键/主页直接删除（不经过表单）；`finish_connection_editor` 在保存名称匹配多个建议时选中该名称对应项。`connection_draft` 打开时整块显示连接编辑页并屏蔽全局快捷键。`consume_alt_g_shortcuts(events)` 仅移除 Alt+G 及其紧邻文本事件。
+- `mod.rs`：UI 子模块声明（`app`、`window`、`commands`、`icons`、`session_actions`、`terminal`、`theme`、`file_picker`、`views`、`widgets`）。
+- `app.rs` 负责 `TaktApp` 主窗口、多标签/平铺/Zen 切换、快捷键与焦点协调、活动标签按需滚动、配置草稿及保存后热同步。顶栏与状态栏调用分别通过 `TopBarState` / `StatusBarState` 数据 struct 传参，减少位置参数和布尔值串位。连接历史保留显式账号，复制标签保留账号和端口。命令增删改排序与已保存连接的新建/编辑/删除都先写盘成功再提交内存，写失败保留编辑页；编辑器关闭/保存/删除成功后经 `focus_main_input` 把焦点还给终端或空闲页地址栏。地址栏选择、欢迎页点击或标签页右键“保存连接”复用 `start_connect`/连接草稿现有流程，不新增执行器；`draft_for_tab_connection` 对未保存标签预填主机、实际端口、用户名，其余字段拷贝全局默认，对来自已保存连接的标签优先打开原条目编辑；`delete_saved_connection` 处理右键/主页直接删除（不经过表单）；`finish_connection_editor` 在保存名称匹配多个建议时选中该名称对应项。`connection_draft` 打开时整块显示连接编辑页并屏蔽全局快捷键。`consume_alt_g_shortcuts(events)` 仅移除 Alt+G 及其紧邻文本事件。
 - `session_actions.rs` 负责 `TabSession`（含单标签错误、实时尺寸、`saved_connection: Option<SavedConnection>` 与 `lua_last_failed` / `lua_last_stopped` / `lua_confirm_seen`）、Login Hook 自动触发保护、单发/群发命令与 Lua 派发、`poll_all_tabs`、`stop_active`。`TabSession::effective_config(&AppConfig)` 用会话快照中的显式字段覆盖全局配置（手工条目缺省字段才回退）；`tab.launch_lua` 与自动登录脚本、命令抽屉触发的 Lua 都使用该生效配置。`label(ip_prefix, default_port)` 优先显示保存名称，非默认端口追加 `:port`；`tooltip()` 显示 `name · user@host:port`。新的待确认首次出现时自动展开 Lua 日志，之后尊重用户收起。
 - `icons.rs`：统一抗锯齿矢量图标库（加号/关闭/上下箭头/三点/搜索/群发/滑块/电源/刷新/录制/急停/侧边栏/五角星/眼睛/文件夹/连接箭头/回底箭头/终端徽标/时钟）及 `icon_btn`。
-- `widgets.rs` 提供共享色彩与绘制函数（聚焦输入框 `input_frame`、分隔线 `hairline_h`/`hairline_v`、中性炭灰按钮 `primary_btn`、文字按钮 `ghost_btn`、限宽开关 `toggle_switch`、分段选择 `segmented_two`、浮层 `popover_frame`、菜单项 `menu_item`、键帽 `kbd_chip`、状态胶囊 `badge_pill` 与呼吸脉冲 `pulse_alpha`）。
+- `theme.rs`：共享炭灰色板全部常量（`BG_*` / `SURFACE_ELEVATED` / `BORDER_*` / `DANGER_BG` / `TEXT_*` / `COLOR_*`）；控件、窗口与视图只从这里取色，不再依赖具体功能模块。
+- `widgets.rs` 提供共享绘制函数（聚焦输入框 `input_frame`、分隔线 `hairline_h`/`hairline_v`、中性炭灰按钮 `primary_btn` / `flat_button`、文字按钮 `ghost_btn`、限宽开关 `toggle_switch`、分段选择 `segmented_two`、浮层 `popover_frame`、菜单项 `menu_item`、键帽 `kbd_chip`、状态胶囊 `badge_pill` 与呼吸脉冲 `pulse_alpha`），以及共享表单组件：`FormRow`（统一标签列宽、右对齐、窄宽度下堆叠）、`TextField`（外框+聚焦边框+提示+密码+字体/边距的可配置单行输入，`width` 为含边框外宽）、`field_width(ui)` 与 `FIELD_TRAILING_WIDTH`（为行尾图标保留统一列宽）。附带离屏几何单测验证有无尾部附件时输入框左右边缘一致。
+- `file_picker.rs`：`FilePicker` 异步原生文件/多文件/目录/Lua 脚本选择器；线程内运行 `rfd::FileDialog`，经 mpsc 返回 `PickResult::{Picked(Vec<PathBuf>), Cancelled}`，`is_pending()` 防重入，`poll()` 不阻塞并在完成时 `request_repaint`。
 
 ### `ui/window/`
-- `top_bar.rs` 提供 `38px` 合并栏，按实际工具宽度分配地址与标签空间，已保存连接与最近连接的统一建议列表：名称/地址/端口/用户过滤、上下键选择、回车连接，行尾编辑菜单与“保存当前地址为连接”入口；长标签截断，后台 Lua 待确认/失败标记；标签页右键菜单对已指定目标的标签提供“保存连接”。`TabVisual` 含 `lua_waiting` / `lua_failed` 与 `tooltip` 字段，后者由 `TabSession::tooltip()` 构造；`show_top_bar` 接收 `saved_connections: &[SavedConnection]`，`history_selected` 索引统一建议列表，`TopBarAction` 新增 `ConnectSaved` / `NewSavedConnection` / `EditSavedConnection` / `DeleteSavedConnection` / `SaveAddressAsConnection` / `SaveTabConnection`。
-- `status_bar.rs` 常态与 Zen 均为 `24px`，按宽度收起次要信息，保留错误、Lua 入口、传输与急停，状态文本支持悬停全文与右键复制；可恢复错误旁有关闭按钮（`StatusBarAction::DismissError`）。`show_status_bar` 接收 `lua_waiting` / `lua_stopped`，`StatusBarAction::CopyStatus(String)` 交由主界面写剪贴板并反馈错误。
+- `top_bar.rs` 提供 `38px` 合并栏，按实际工具宽度分配地址与标签空间；地址输入与导航键在此处理，建议列表绘制由 `address_popup.rs` 承担。长标签截断，后台 Lua 待确认/失败标记；标签页右键菜单对已指定目标的标签提供“保存连接”。`TabVisual` 含 `lua_waiting` / `lua_failed` 与 `tooltip` 字段，后者由 `TabSession::tooltip()` 构造；`show_top_bar(ui, TopBarState)` 接收 `config`、`target_input`、`history`、`saved_connections`、`tabs`、视图开关与 `history_open/history_selected` 引用；`TopBarAction` 包含 `ConnectSaved` / `NewSavedConnection` / `EditSavedConnection` / `DeleteSavedConnection` / `SaveAddressAsConnection` / `SaveTabConnection`。
+- `address_popup.rs`：从 `top_bar.rs` 拆出的地址栏统一建议弹层：`filtered_history`、`selected_suggestion_action` 与 `show_suggestions_popup`；负责已保存连接/最近连接过滤、名称/地址/端口/用户行、行尾编辑/右键菜单、上下键高亮滚动、新建连接与“保存当前地址为连接”入口、点击外部收起。
+- `status_bar.rs` 常态与 Zen 均为 `24px`，按宽度收起次要信息，保留错误、Lua 入口、传输与急停，状态文本支持悬停全文与右键复制；可恢复错误旁有关闭按钮（`StatusBarAction::DismissError`）。`show_status_bar(ui, StatusBarState)` 以 struct 传入会话快照、Lua 状态、传输与错误/toast；`StatusBarAction::CopyStatus(String)` 交由主界面写剪贴板并反馈错误。
 - `frame.rs`：无边框窗口框架控制（8 方向边缘/角落缩放与光标切换、非最大化 1px 外描边、标题栏拖拽与双击最大化、Windows 风格最小化/最大化还原/关闭矢量三键）。
 
 ### `ui/commands/`
-- `panel.rs` & `editor.rs` 提供默认 `288px`、可调 `228..=440px` 命令抽屉，精确预算重命名宽度，固定行尾工具占位，搜索上下键选择并滚动，显示当前/群发目标范围，无已连接目标时禁用执行并在点击/回车时返回 `CmdPanelAction::NoConnection`。编辑命令时为抽屉内独占的可滚动视图，不渲染列表；右键删除先进入编辑器二次确认；编辑器 Id 按命令隔离，新建/复制自动聚焦名称，校验错误在输入合法后清除，有改动时关闭需再次确认；草稿在应用确认落盘前保持打开。`show_cmd_panel(...) -> CmdPanelOutput` 新增 `return_focus_terminal`；`show_inline_editor(ui: &mut Ui, draft: &mut CmdEditorDraft, groups: &[String]) -> EditorOutcome`。`panel.rs` 是抽屉与列表，`editor.rs` 是内联编辑器与草稿状态。
+- `panel.rs` & `editor.rs` 提供默认 `288px`、可调 `228..=440px` 命令抽屉，精确预算重命名宽度，固定行尾工具占位，搜索上下键选择并滚动，显示当前/群发目标范围，无已连接目标时禁用执行并在点击/回车时返回 `CmdPanelAction::NoConnection`。编辑命令时为抽屉内独占的可滚动视图，不渲染列表；右键删除先进入编辑器二次确认；编辑器 Id 按命令隔离，新建/复制自动聚焦名称，校验错误在输入合法后清除，有改动时关闭需再次确认；草稿在应用确认落盘前保持打开。顶部卡片的文本按钮改用共享 `flat_button`；编辑表单的标签/输入行使用共享 `FormRow`/`TextField`，Rz 多文件与 Lua 文件选择使用共享 `FilePicker`。`show_cmd_panel(...) -> CmdPanelOutput` 包含 `return_focus_terminal`；`show_inline_editor(ui: &mut Ui, draft: &mut CmdEditorDraft, groups: &[String]) -> EditorOutcome`。`panel.rs` 是抽屉与列表，`editor.rs` 是内联编辑器与草稿状态。
 
 ### `ui/terminal/`
 - `view.rs`、`render.rs`、`search.rs` & `codec.rs` 负责合批终端绘制、选区/鼠标/IME/xterm 输入与全局快捷键过滤，保留 `Ctrl+C` 发送中断语义，新增 `Ctrl+Shift+C` 复制选区；空/非文本剪贴板粘贴视为无需操作。日志文本选择期间阻断终端键盘发送，点击终端恢复。搜索浮层与回底按钮按会话隔离，窄窗格搜索双行布局，Esc 由搜索层消费；搜索命中缓存按终端代次/网格尺寸变化及重新打开时重算，避免新输出、缩放、滚屏后高亮错位。`view.rs` 是 `TerminalView` 与输入/滚动/缩放，`render.rs` 是网格快照与合批绘制，`search.rs` 是命中计算与搜索浮层，`codec.rs` 是配色/键位与鼠标编码。
 
 ### `ui/views/`
 - `welcome.rs` 提供可滚动空闲页，固定显示“+ 新建连接”按钮，保留默认连接配置入口，优先显示已保存连接（名称 + 地址，右键编辑/直接删除）再显示最近连接；随宽度切换单/双列与快捷键，长地址截断并悬停显示完整内容。`show_welcome_view(ui, config, history, saved_connections) -> WelcomeAction`（`ConnectSaved` / `NewConnection` / `EditConnection` / `DeleteConnection` 等）。
-- `connections.rs` 提供连接编辑页与草稿：`ConnectionDraft`（新建时从全局默认拷贝端口/用户名/密码/私钥/登录脚本；从已保存读取完整值、旧手工缺省字段回退全局；从地址栏输入预填）、字段名称/地址/端口/用户名/密码/私钥/登录脚本，密码可见切换与私钥/脚本文件选择，端口与重名/地址格式校验，未保存二次确认；标题栏使用全宽 `Sides` 布局（关闭按钮固定最右），表单标签统一右对齐到 72px 列，所有行保留相同的 36px 尾部工具列使输入框右边缘对齐，输入与提示统一比例字体；`show_connection_view(ui, draft, defaults, connections) -> ConnectionViewOutcome`（`None` / `Save` / `Delete` / `Cancel`）。
+- `connections.rs` 提供连接编辑页与草稿：`ConnectionDraft`（新建时从全局默认拷贝端口/用户名/密码/私钥/登录脚本；从已保存读取完整值、旧手工缺省字段回退全局；从地址栏输入预填）、字段名称/地址/端口/用户名/密码/私钥/登录脚本，密码可见切换与私钥/脚本文件选择，端口与重名/地址格式校验，未保存二次确认；标题栏使用全宽 `Sides` 布局（关闭按钮固定最右），表单使用共享 `FormRow`/`TextField`/`field_width`（标签右对齐到 72px 列、36px 尾部工具列、输入外宽统一），输入与提示统一比例字体，私钥/脚本选择走共享 `FilePicker`；`show_connection_view(ui, draft, defaults, connections) -> ConnectionViewOutcome`（`None` / `Save` / `Delete` / `Cancel`）。
 - `grid.rs` 提供自动网格平铺视图（`ViewMode`、`compute_grid_layout`、`paginate_grid` 与边界单测），每页上限 9 格，标题工具占位固定，长标题限宽，非默认端口显示在标题上，悬停显示完整 `user@host:port`，双击放大，冷青焦点框与群发态琥珀框。`show_grid_view` 接收 `default_port`。
-- `settings.rs` 提供 5 分类设置页，独立滚动导航与内容、固定保存区、未保存状态、草稿撤销、端口/重连间隔校验与异步 `FirmwareLockWatcher`；`copy_on_select` 与 `right_click_paste` 是两个独立开关，草稿恢复合法后清除旧校验错误。`show_settings_view(ui: &mut Ui, draft: &mut ConfigDraft, saved_config: &AppConfig, firmware_lock: Option<&FirmwareLockInfo>) -> SettingsOutcome`。
+- `settings.rs` 提供 5 分类设置页，独立滚动导航与内容、固定保存区、未保存状态、草稿撤销、端口/重连间隔校验与异步 `FirmwareLockWatcher`；`copy_on_select` 与 `right_click_paste` 是两个独立开关，草稿恢复合法后清除旧校验错误。输入/密码/路径行使用共享 `FormRow`/`TextField`/`field_width`（所有字段含尾部图标统一右边缘），文件与目录选择走共享 `FilePicker`；`show_settings_view(ui: &mut Ui, draft: &mut ConfigDraft, saved_config: &AppConfig, firmware_lock: Option<&FirmwareLockInfo>) -> SettingsOutcome`。
 - `lua_log.rs` 提供可调高度 Lua 日志面板，日志可选复制，每会话独立滚动与恢复跟随，区分运行/确认/完成/失败/停止，确认内容限高；待确认时也可收起，由状态栏入口重新打开。`show_lua_log_panel(ui: &mut Ui, log_id: Id, script_name: Option<&str>, lua_state: Option<&LuaUiState>, last_failed: bool, last_stopped: bool, pending_confirm: Option<&str>, entries: &[LuaLogEntry]) -> LuaLogAction`。
 
 ## `scripts/`

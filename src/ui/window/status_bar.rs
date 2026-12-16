@@ -31,27 +31,46 @@ pub enum StatusBarAction {
     DismissError,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn show_status_bar(
-    ui: &mut egui::Ui,
-    snapshot: &SessionSnapshot,
-    has_target: bool,
-    term_size: (u16, u16),
-    zoom_pct: u32,
-    is_logging: bool,
-    zen_mode: bool,
-    broadcast: bool,
-    firmware_lock: Option<&FirmwareLockInfo>,
-    lua_running: bool,
-    lua_waiting: bool,
-    lua_has_logs: bool,
-    lua_failed: bool,
-    lua_stopped: bool,
-    lua_log_open: bool,
-    hover_preview: Option<&str>,
-    local_error: Option<&str>,
-    toast: Option<&str>,
-) -> StatusBarAction {
+pub struct StatusBarState<'a> {
+    pub snapshot: &'a SessionSnapshot,
+    pub has_target: bool,
+    pub term_size: (u16, u16),
+    pub zoom_pct: u32,
+    pub is_logging: bool,
+    pub zen_mode: bool,
+    pub broadcast: bool,
+    pub firmware_lock: Option<&'a FirmwareLockInfo>,
+    pub lua_running: bool,
+    pub lua_waiting: bool,
+    pub lua_has_logs: bool,
+    pub lua_failed: bool,
+    pub lua_stopped: bool,
+    pub lua_log_open: bool,
+    pub hover_preview: Option<&'a str>,
+    pub local_error: Option<&'a str>,
+    pub toast: Option<&'a str>,
+}
+
+pub fn show_status_bar(ui: &mut egui::Ui, state: StatusBarState<'_>) -> StatusBarAction {
+    let StatusBarState {
+        snapshot,
+        has_target,
+        term_size,
+        zoom_pct,
+        is_logging,
+        zen_mode,
+        broadcast,
+        firmware_lock,
+        lua_running,
+        lua_waiting,
+        lua_has_logs,
+        lua_failed,
+        lua_stopped,
+        lua_log_open,
+        hover_preview,
+        local_error,
+        toast,
+    } = state;
     let mut action = StatusBarAction::None;
     let mut copied_status = None;
     let mut dismiss_error = false;
