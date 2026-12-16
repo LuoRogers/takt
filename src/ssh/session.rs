@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,20 +9,20 @@ use eframe::egui;
 use russh::ChannelMsg;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::config::TransferConfig;
-use crate::echo_buffer::{CancelSignal, EchoBuffer};
-use crate::ssh_transport::{
+use super::transport::{
     ActiveConnection, ConnectOutcome, ReconnectWait, RepaintThrottle, WorkerCtx, arm_reconnect,
     clear_pending_zmodem, close_connection, connect_interruptible, on_unexpected_drop,
     process_incoming_bytes, publish_disconnected, publish_error, publish_snapshot,
     reply_exec_error, resize_term, sniff_and_feed, spawn_exec_command,
 };
-pub use crate::ssh_transport::{
+pub use super::transport::{
     ExecResult, SessionBridge, SharedTerm, TermEventProxy, TermSize, lock_term,
 };
-use crate::zmodem_bridge::{TransferOutcome, TransferProgress};
-use crate::zmodem_util::TransferStatus;
-use crate::zmodem_util::dispatch_zmodem;
+use crate::config::TransferConfig;
+use crate::echo_buffer::{CancelSignal, EchoBuffer};
+use crate::zmodem::bridge::{TransferOutcome, TransferProgress};
+use crate::zmodem::util::TransferStatus;
+use crate::zmodem::util::dispatch_zmodem;
 
 const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 
@@ -95,6 +96,7 @@ pub struct SshSessionHandle {
     cmd_tx: mpsc::UnboundedSender<UiCmd>,
     snapshot_rx: watch::Receiver<SessionSnapshot>,
     term: SharedTerm,
+    term_generation: Arc<AtomicU64>,
     echo: Arc<EchoBuffer>,
 }
 
@@ -124,11 +126,14 @@ impl SshSessionHandle {
         let echo = Arc::new(EchoBuffer::new());
 
         let worker_term = Arc::clone(&term);
+        let term_generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = Arc::clone(&term_generation);
         let worker_echo = Arc::clone(&echo);
         runtime.spawn(session_worker(
             cmd_rx,
             snapshot_tx,
             worker_term,
+            worker_generation,
             worker_echo,
             ctx,
             transfer_cfg,
@@ -138,6 +143,7 @@ impl SshSessionHandle {
             cmd_tx,
             snapshot_rx,
             term,
+            term_generation,
             echo,
         }
     }
@@ -152,6 +158,17 @@ impl SshSessionHandle {
 
     pub fn term(&self) -> &SharedTerm {
         &self.term
+    }
+
+    /// Monotonic revision of the terminal grid. It advances on received bytes
+    /// and local grid mutations (clear/resize requests), so cached views can
+    /// drop stale data.
+    pub fn term_generation(&self) -> u64 {
+        self.term_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_term_generation(&self) {
+        self.term_generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn is_logging(&self) -> bool {
@@ -243,6 +260,7 @@ async fn session_worker(
     mut cmd_rx: mpsc::UnboundedReceiver<UiCmd>,
     snapshot_tx: watch::Sender<SessionSnapshot>,
     term: SharedTerm,
+    term_generation: Arc<AtomicU64>,
     echo: Arc<EchoBuffer>,
     ctx: egui::Context,
     transfer_cfg: TransferConfig,
@@ -251,6 +269,7 @@ async fn session_worker(
         snapshot_tx,
         throttle: RepaintThrottle::new(ctx),
         term,
+        term_generation,
         echo,
         parser: ansi::Processor::new(),
         transfer_cfg,
@@ -388,6 +407,7 @@ async fn session_worker(
                                 if !trailing.is_empty() {
                                     process_incoming_bytes(
                                         &w.term,
+                                        &w.term_generation,
                                         &w.echo,
                                         &mut w.parser,
                                         &trailing,
@@ -629,7 +649,13 @@ async fn attempt_connect(
         } else {
             format!("\r\n[takt] Connected {target}\r\n")
         };
-        process_incoming_bytes(&w.term, &w.echo, &mut w.parser, banner.as_bytes());
+        process_incoming_bytes(
+            &w.term,
+            &w.term_generation,
+            &w.echo,
+            &mut w.parser,
+            banner.as_bytes(),
+        );
         publish_snapshot(
             w,
             SessionSnapshot {
@@ -656,7 +682,13 @@ async fn wait_sniff_flush(has_pending: bool) {
 
 fn flush_sniff_tail(w: &mut WorkerCtx, sniff_tail: &mut Vec<u8>) {
     if !sniff_tail.is_empty() {
-        process_incoming_bytes(&w.term, &w.echo, &mut w.parser, sniff_tail);
+        process_incoming_bytes(
+            &w.term,
+            &w.term_generation,
+            &w.echo,
+            &mut w.parser,
+            sniff_tail,
+        );
         sniff_tail.clear();
         w.throttle.notify();
     }

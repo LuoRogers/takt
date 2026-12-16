@@ -15,14 +15,13 @@ use crate::ui::icons::{
     paint_terminal_badge, paint_transfer,
 };
 use crate::ui::terminal::BG_CANVAS;
-use crate::ui::top_bar::{
+use crate::ui::widgets::{
+    BORDER_SUBTLE, ghost_btn, hairline_h, input_frame, primary_btn, toggle_switch,
+};
+use crate::ui::window::top_bar::{
     BG_BAR, BG_HOVER, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE, TEXT_MUTED, TEXT_PRIMARY,
 };
-use crate::ui::widgets::{
-    BORDER_INPUT, BORDER_SUBTLE, SURFACE_ELEVATED, badge_pill, ghost_btn, hairline_h, input_frame,
-    primary_btn, toggle_switch,
-};
-use crate::zmodem_util::compute_short_sha256;
+use crate::zmodem::util::compute_short_sha256;
 
 const SECTION_TEXT: Color32 = Color32::from_rgb(0x6E, 0x76, 0x81);
 
@@ -173,6 +172,29 @@ impl ConfigDraft {
         self.section = keep_section;
     }
 
+    fn is_modified(&self, cfg: &AppConfig) -> bool {
+        self.ip_prefix != cfg.connection.ip_prefix
+            || self.port_text != cfg.connection.default_port.to_string()
+            || self.username != cfg.connection.username
+            || self.password != cfg.connection.password
+            || self.identity_file != cfg.connection.identity_file
+            || self.auto_reconnect != cfg.connection.auto_reconnect
+            || self.interval_text != cfg.connection.reconnect_interval_secs.to_string()
+            || self.login_script != cfg.connection.login_script
+            || self.font_size != cfg.terminal.font_size.clamp(10.0, 24.0)
+            || self.line_height != cfg.terminal.line_height.clamp(1.05, 1.60)
+            || self.cursor_style != cfg.terminal.cursor_style
+            || self.copy_on_select != cfg.terminal.copy_on_select
+            || self.right_click_paste != cfg.terminal.right_click_paste
+            || self.grid_gap_px != cfg.grid.gap_px.clamp(1.0, 6.0)
+            || self.grid_compact_font_delta != cfg.grid.compact_font_delta.clamp(0.0, 3.0)
+            || self.grid_refresh_hz != cfg.grid.refresh_hz.clamp(15, 60)
+            || self.grid_show_add_slot != cfg.grid.show_add_slot
+            || self.sz_download_dir != cfg.transfer.sz_download_dir
+            || self.batch_firmware != cfg.transfer.batch_firmware
+            || self.batch_lock_enabled != cfg.transfer.batch_lock_enabled
+    }
+
     fn poll_picker(&mut self) {
         let Some((target, rx)) = &self.picker_rx else {
             return;
@@ -234,8 +256,9 @@ impl ConfigDraft {
             .interval_text
             .trim()
             .parse::<u64>()
-            .map_err(|_| "重连间隔无效".to_string())?
-            .max(1);
+            .ok()
+            .filter(|seconds| *seconds > 0)
+            .ok_or_else(|| "重连间隔必须为正整数".to_string())?;
         let sz_dir = self.sz_download_dir.trim();
         let sz_download_dir = if sz_dir.is_empty() {
             "workspace/downloads".to_string()
@@ -285,6 +308,7 @@ pub enum SettingsOutcome {
 pub fn show_settings_view(
     ui: &mut egui::Ui,
     draft: &mut ConfigDraft,
+    saved_config: &AppConfig,
     firmware_lock: Option<&FirmwareLockInfo>,
 ) -> SettingsOutcome {
     draft.poll_picker();
@@ -300,15 +324,19 @@ pub fn show_settings_view(
         && ui
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Enter));
+    if draft.error.is_some() && draft.build().is_ok() {
+        draft.error = None;
+    }
 
     let mut outcome = SettingsOutcome::None;
     let avail = ui.available_size();
-    let container_w = 720.0_f32.min((avail.x - 32.0).max(460.0));
-    let container_h = (avail.y - 28.0).max(320.0);
+    let inset = if avail.x < 620.0 { 8.0 } else { 16.0 };
+    let container_w = 760.0_f32.min((avail.x - inset * 2.0).max(0.0));
+    let container_h = (avail.y - 16.0).max(0.0);
 
     let (outer_rect, _) = ui.allocate_exact_size(avail, Sense::hover());
     let card_x = outer_rect.center().x - container_w * 0.5;
-    let card_y = outer_rect.min.y + ((outer_rect.height() - container_h) * 0.5).max(12.0);
+    let card_y = outer_rect.min.y + 8.0;
     let card_rect = Rect::from_min_size(
         Pos2::new(card_x, card_y),
         Vec2::new(container_w, container_h),
@@ -316,7 +344,7 @@ pub fn show_settings_view(
 
     let header_h = 42.0;
     let footer_h = 46.0;
-    let nav_w = 156.0;
+    let nav_w = if container_w < 620.0 { 128.0 } else { 148.0 };
 
     let header_rect = Rect::from_min_max(
         card_rect.min,
@@ -337,9 +365,8 @@ pub fn show_settings_view(
         Pos2::new(card_rect.max.x, body_bottom),
     );
 
-    // Card backgrounds & borders
     let p = ui.painter();
-    p.rect_filled(card_rect, CornerRadius::same(8), SURFACE_ELEVATED);
+    p.rect_filled(card_rect, CornerRadius::same(6), BG_CANVAS);
     p.rect_filled(
         header_rect,
         CornerRadius {
@@ -366,14 +393,6 @@ pub fn show_settings_view(
     p.line_segment([header_rect.left_bottom(), header_rect.right_bottom()], div);
     p.line_segment([footer_rect.left_top(), footer_rect.right_top()], div);
     p.line_segment([nav_rect.right_top(), nav_rect.right_bottom()], div);
-    p.rect_stroke(
-        card_rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, BORDER_INPUT),
-        egui::StrokeKind::Inside,
-    );
-
-    // Header content
     let mut hdr_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(header_rect.shrink2(Vec2::new(16.0, 0.0)))
@@ -387,10 +406,13 @@ pub fn show_settings_view(
     );
     hdr_ui.add_space(6.0);
     hdr_ui.label(
-        RichText::new("config.toml")
-            .color(COLOR_IDLE)
-            .monospace()
-            .size(11.0),
+        RichText::new(if draft.is_modified(saved_config) {
+            "未保存"
+        } else {
+            "config.toml"
+        })
+        .color(COLOR_IDLE)
+        .size(11.0),
     );
     hdr_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if icon_btn(
@@ -408,66 +430,38 @@ pub fn show_settings_view(
         }
     });
 
-    // Left navigation sidebar
     let mut nav_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(nav_rect.shrink2(Vec2::new(10.0, 12.0)))
             .layout(Layout::top_down(Align::LEFT)),
     );
-    nav_ui.spacing_mut().item_spacing.y = 4.0;
-    if nav_item(
-        &mut nav_ui,
-        "连接配置",
-        draft.section == SettingsSection::Connection,
-        paint_sliders,
-    )
-    .clicked()
-    {
-        draft.section = SettingsSection::Connection;
-    }
-    if nav_item(
-        &mut nav_ui,
-        "外观与终端",
-        draft.section == SettingsSection::Terminal,
-        |p, c, col| paint_terminal_badge(p, c, 14.0, col),
-    )
-    .clicked()
-    {
-        draft.section = SettingsSection::Terminal;
-    }
-    if nav_item(
-        &mut nav_ui,
-        "网格平铺",
-        draft.section == SettingsSection::Grid,
-        paint_grid,
-    )
-    .clicked()
-    {
-        draft.section = SettingsSection::Grid;
-    }
-    if nav_item(
-        &mut nav_ui,
-        "ZModem 传输",
-        draft.section == SettingsSection::Transfer,
-        paint_transfer,
-    )
-    .clicked()
-    {
-        draft.section = SettingsSection::Transfer;
-    }
-    if nav_item(
-        &mut nav_ui,
-        "快捷键",
-        draft.section == SettingsSection::Shortcuts,
-        paint_keyboard,
-    )
-    .clicked()
-    {
-        draft.section = SettingsSection::Shortcuts;
-    }
+    ScrollArea::vertical()
+        .id_salt("takt_settings_nav")
+        .auto_shrink([false, false])
+        .show(&mut nav_ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for (section, title, icon) in [
+                (
+                    SettingsSection::Connection,
+                    "连接配置",
+                    paint_sliders as fn(&egui::Painter, Pos2, Color32),
+                ),
+                (
+                    SettingsSection::Terminal,
+                    "外观与终端",
+                    paint_settings_terminal,
+                ),
+                (SettingsSection::Grid, "网格平铺", paint_grid),
+                (SettingsSection::Transfer, "文件传输", paint_transfer),
+                (SettingsSection::Shortcuts, "快捷键", paint_keyboard),
+            ] {
+                if nav_item(ui, title, draft.section == section, icon).clicked() {
+                    draft.section = section;
+                }
+            }
+        });
 
-    // Right scrollable form content
-    let content_inner = content_rect.shrink2(Vec2::new(20.0, 16.0));
+    let content_inner = content_rect.shrink2(Vec2::new(16.0, 12.0));
     let mut body_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(content_inner)
@@ -475,7 +469,7 @@ pub fn show_settings_view(
     );
     body_ui.set_clip_rect(content_rect);
     ScrollArea::vertical()
-        .id_salt("takt_settings_content_scroll")
+        .id_salt(("takt_settings_content_scroll", draft.section as u8))
         .auto_shrink([false, false])
         .show(&mut body_ui, |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
@@ -489,39 +483,62 @@ pub fn show_settings_view(
             }
         });
 
-    // Bottom footer bar
     let mut ftr_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(footer_rect.shrink2(Vec2::new(16.0, 0.0)))
             .layout(Layout::left_to_right(Align::Center)),
     );
-    if ghost_btn(&mut ftr_ui, "恢复默认", TEXT_MUTED, [72.0, 26.0])
-        .on_hover_text("将当前草稿重置为默认配置")
-        .clicked()
-    {
+    let modified = draft.is_modified(saved_config);
+    let ((reset_defaults, discard), save_clicked) = egui::Sides::new().shrink_left().show(
+        &mut ftr_ui,
+        |ui| {
+            let reset = ghost_btn(ui, "恢复默认", TEXT_MUTED, [72.0, 26.0])
+                .on_hover_text("将当前草稿重置为默认配置")
+                .clicked();
+            let discard = modified
+                && ghost_btn(ui, "撤销更改", TEXT_MUTED, [72.0, 26.0])
+                    .on_hover_text("恢复当前已保存的配置")
+                    .clicked();
+            if let Some(err) = &draft.error {
+                ui.add(
+                    egui::Label::new(RichText::new(err).color(COLOR_ERROR).size(11.5)).truncate(),
+                )
+                .on_hover_text(err);
+            }
+            (reset, discard)
+        },
+        |ui| {
+            ui.add_enabled_ui(modified, |ui| primary_btn(ui, "保存配置", [84.0, 26.0]))
+                .inner
+                .on_hover_text("保存配置 (Ctrl+Enter)")
+                .clicked()
+        },
+    );
+    if reset_defaults {
         draft.reset_defaults();
+    } else if discard {
+        let section = draft.section;
+        *draft = ConfigDraft::from_config(saved_config);
+        draft.section = section;
     }
-    if let Some(err) = &draft.error {
-        ftr_ui.add_space(10.0);
-        ftr_ui.label(RichText::new(err).color(COLOR_ERROR).size(11.5));
-    }
-    ftr_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        if save_shortcut || primary_btn(ui, "保存配置", [84.0, 26.0]).clicked() {
-            match draft.build() {
-                Ok(cfg) => {
-                    draft.error = None;
-                    outcome = SettingsOutcome::Save(Box::new(cfg));
-                }
-                Err(err) => draft.error = Some(err),
+    if modified && (save_shortcut || save_clicked) {
+        match draft.build() {
+            Ok(cfg) => {
+                draft.error = None;
+                outcome = SettingsOutcome::Save(Box::new(cfg));
+            }
+            Err(err) => {
+                draft.section = SettingsSection::Connection;
+                draft.error = Some(err);
             }
         }
-        if ghost_btn(ui, "取消", TEXT_MUTED, [56.0, 26.0]).clicked() {
-            outcome = SettingsOutcome::Close;
-        }
-    });
+    }
 
     outcome
+}
+
+fn paint_settings_terminal(painter: &egui::Painter, center: Pos2, color: Color32) {
+    paint_terminal_badge(painter, center, 14.0, color);
 }
 
 fn nav_item(
@@ -588,17 +605,34 @@ fn show_connection_section(ui: &mut egui::Ui, draft: &mut ConfigDraft, ctx: &egu
         &mut draft.ip_prefix,
         "192.168.10.",
     );
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        compact_field(ui, "默认端口", "port", &mut draft.port_text, 80.0);
-        compact_field(
-            ui,
-            "重连间隔(秒)",
-            "interval",
-            &mut draft.interval_text,
-            72.0,
-        );
-    });
+    text_row(ui, "默认端口", "port", &mut draft.port_text, "22");
+    if draft
+        .port_text
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|v| *v > 0)
+        .is_none()
+    {
+        field_error(ui, "端口范围为 1–65535");
+    }
+    text_row(
+        ui,
+        "重连间隔(秒)",
+        "interval",
+        &mut draft.interval_text,
+        "3",
+    );
+    if draft
+        .interval_text
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|v| *v > 0)
+        .is_none()
+    {
+        field_error(ui, "重连间隔必须为正整数");
+    }
     text_row(ui, "默认用户名", "username", &mut draft.username, "root");
     password_row(ui, &mut draft.password, &mut draft.show_password);
 
@@ -642,23 +676,24 @@ fn show_terminal_section(ui: &mut egui::Ui, draft: &mut ConfigDraft) {
         "x",
     );
 
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(96.0, 26.0),
-            egui::Label::new(RichText::new("光标样式").color(TEXT_MUTED).size(12.0)),
-        );
+    field_row(ui, "光标样式", |ui| {
         cursor_style_segmented(ui, &mut draft.cursor_style);
     });
 
     hairline_h(ui);
     section_title(ui, "鼠标与剪贴板交互");
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(96.0, 26.0),
-            egui::Label::new(RichText::new("交互模式").color(TEXT_MUTED).size(12.0)),
-        );
-        mouse_mode_segmented(ui, &mut draft.copy_on_select, &mut draft.right_click_paste);
-    });
+    toggle_switch(
+        ui,
+        &mut draft.copy_on_select,
+        "划选松手自动复制",
+        COLOR_ONLINE,
+    );
+    toggle_switch(
+        ui,
+        &mut draft.right_click_paste,
+        "右键单击粘贴（关闭后显示右键菜单）",
+        COLOR_ONLINE,
+    );
 }
 
 fn show_grid_section(ui: &mut egui::Ui, draft: &mut ConfigDraft) {
@@ -718,18 +753,23 @@ fn show_transfer_section(
     if let Some(lock) = firmware_lock {
         ui.horizontal(|ui| {
             ui.label(RichText::new("当前校验").color(TEXT_MUTED).size(12.0));
-            badge_pill(
-                ui,
-                &format!("{} · {}", lock.filename, lock.short_sha256),
-                COLOR_CYAN,
-            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{} · {}", lock.filename, lock.short_sha256))
+                        .monospace()
+                        .color(COLOR_CYAN)
+                        .size(11.5),
+                )
+                .truncate(),
+            )
+            .on_hover_text(format!("{} · {}", lock.filename, lock.short_sha256));
         });
     }
 }
 
 fn show_shortcuts_section(ui: &mut egui::Ui) {
     section_title(ui, "全局与视图快捷键");
-    let items: [(&str, &str); 13] = [
+    let items: [(&str, &str); 14] = [
         ("Alt+G / Ctrl+Shift+G", "切换单标签 / 网格平铺视图"),
         ("Ctrl+,", "打开 / 关闭设置界面"),
         ("Ctrl+Shift+L", "聚焦顶栏快速连接地址栏"),
@@ -737,32 +777,40 @@ fn show_shortcuts_section(ui: &mut egui::Ui) {
         ("Ctrl+Shift+F", "终端回滚缓冲区搜索"),
         ("Ctrl+T", "新建标签页"),
         ("Ctrl+W", "关闭当前标签页"),
-        ("Ctrl+Tab / Shift+Tab", "顺序 / 逆序切换标签页"),
+        ("Ctrl+Tab / Ctrl+Shift+Tab", "顺序 / 逆序切换标签页"),
         ("Ctrl+1 .. Ctrl+9", "直接跳转至第 1~9 个标签/窗格"),
         ("Ctrl++ / Ctrl+- / Ctrl+0", "放大 / 缩小 / 重置终端字体"),
+        ("Ctrl+Shift+C", "复制终端选区"),
         ("F11", "全屏极简模式（兼容多机监控墙）"),
         ("双击网格顶条", "放大单显该窗格（切回单标签）"),
         ("按住 Shift + 鼠标", "TUI 鼠标模式下临时划选复制/粘贴"),
     ];
     for (keys, desc) in items {
-        ui.horizontal(|ui| {
-            let key_w = 178.0;
-            ui.allocate_ui_with_layout(
-                Vec2::new(key_w, 24.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    Frame::NONE
-                        .fill(BG_CANVAS)
-                        .stroke(Stroke::new(1.0, BORDER_INPUT))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(7, 2))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(keys).color(COLOR_CYAN).monospace().size(11.0));
-                        });
-                },
-            );
-            ui.label(RichText::new(desc).color(TEXT_PRIMARY).size(12.0));
-        });
+        if ui.available_width() < 420.0 {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(
+                    RichText::new(keys)
+                        .color(TEXT_PRIMARY)
+                        .monospace()
+                        .size(11.5),
+                );
+                ui.label(RichText::new(desc).color(TEXT_MUTED).size(12.0));
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    Vec2::new(190.0, 24.0),
+                    egui::Label::new(
+                        RichText::new(keys)
+                            .color(TEXT_PRIMARY)
+                            .monospace()
+                            .size(11.5),
+                    ),
+                );
+                ui.label(RichText::new(desc).color(TEXT_MUTED).size(12.0));
+            });
+        }
     }
 }
 
@@ -770,13 +818,37 @@ fn section_title(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).color(SECTION_TEXT).size(11.0).strong());
 }
 
+fn field_error(ui: &mut egui::Ui, message: &str) {
+    ui.label(RichText::new(message).color(COLOR_ERROR).size(11.0));
+}
+
+fn field_row<R>(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if ui.available_width() < 350.0 {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.label(RichText::new(label).color(TEXT_MUTED).size(12.0));
+            ui.horizontal(body).inner
+        })
+        .inner
+    } else {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                Vec2::new(96.0, 26.0),
+                egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
+            );
+            body(ui)
+        })
+        .inner
+    }
+}
+
 fn cursor_style_segmented(ui: &mut egui::Ui, style: &mut CursorStyle) {
     Frame::NONE
-        .fill(BG_CANVAS)
-        .stroke(Stroke::new(1.0, BORDER_INPUT))
+        .fill(BG_BAR)
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
+            let item_width = ((ui.available_width() - 4.0) / 3.0).clamp(0.0, 62.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (lbl, val) in [
@@ -786,7 +858,7 @@ fn cursor_style_segmented(ui: &mut egui::Ui, style: &mut CursorStyle) {
                 ] {
                     let active = *style == val;
                     let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(62.0, 22.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(item_width, 24.0), Sense::click());
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                     if active {
                         ui.painter()
@@ -813,54 +885,6 @@ fn cursor_style_segmented(ui: &mut egui::Ui, style: &mut CursorStyle) {
         });
 }
 
-fn mouse_mode_segmented(
-    ui: &mut egui::Ui,
-    copy_on_select: &mut bool,
-    right_click_paste: &mut bool,
-) {
-    let quick_mode = *right_click_paste;
-    Frame::NONE
-        .fill(BG_CANVAS)
-        .stroke(Stroke::new(1.0, BORDER_INPUT))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (lbl, is_quick, width) in [
-                    ("划选复制 + 右键粘贴", true, 134.0),
-                    ("右键上下文菜单", false, 112.0),
-                ] {
-                    let active = quick_mode == is_quick;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
-                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    if active {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(3), BG_HOVER);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(3),
-                            Color32::from_rgba_unmultiplied(0x23, 0x28, 0x30, 120),
-                        );
-                    }
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        lbl,
-                        egui::FontId::proportional(11.5),
-                        if active { TEXT_PRIMARY } else { TEXT_MUTED },
-                    );
-                    if resp.clicked() {
-                        *copy_on_select = is_quick;
-                        *right_click_paste = is_quick;
-                    }
-                }
-            });
-        });
-}
-
 fn slider_row_f32(
     ui: &mut egui::Ui,
     label: &str,
@@ -869,11 +893,8 @@ fn slider_row_f32(
     step: f64,
     suffix: &str,
 ) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(96.0, 24.0),
-            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
-        );
+    field_row(ui, label, |ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(0.0, 180.0);
         ui.add(Slider::new(value, range).step_by(step).show_value(false));
         ui.label(
             RichText::new(format!("{value:.2}{suffix}"))
@@ -891,11 +912,8 @@ fn slider_row_u64(
     range: std::ops::RangeInclusive<u64>,
     suffix: &str,
 ) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(96.0, 24.0),
-            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
-        );
+    field_row(ui, label, |ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(0.0, 180.0);
         ui.add(Slider::new(value, range).show_value(false));
         ui.label(
             RichText::new(format!("{value}{suffix}"))
@@ -922,6 +940,7 @@ fn input_box(
             .password(password)
             .frame(Frame::NONE)
             .desired_width(width)
+            .min_size(Vec2::ZERO)
             .hint_text(RichText::new(hint).color(SECTION_TEXT).size(12.0))
             .font(egui::FontId::monospace(12.0))
             .text_color(TEXT_PRIMARY);
@@ -930,31 +949,15 @@ fn input_box(
 }
 
 fn text_row(ui: &mut egui::Ui, label: &str, id_salt: &str, value: &mut String, hint: &str) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(96.0, 26.0),
-            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
-        );
-        let w = (ui.available_width() - 24.0).max(160.0);
+    field_row(ui, label, |ui| {
+        let w = (ui.available_width() - 16.0).max(0.0);
         input_box(ui, id_salt, w, value, hint, false);
     });
 }
 
-fn compact_field(ui: &mut egui::Ui, label: &str, id_salt: &str, value: &mut String, width: f32) {
-    ui.add_sized(
-        Vec2::new(96.0, 26.0),
-        egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
-    );
-    input_box(ui, id_salt, width, value, "", false);
-}
-
 fn password_row(ui: &mut egui::Ui, value: &mut String, show: &mut bool) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(96.0, 26.0),
-            egui::Label::new(RichText::new("默认密码").color(TEXT_MUTED).size(12.0)),
-        );
-        let w = (ui.available_width() - 56.0).max(140.0);
+    field_row(ui, "默认密码", |ui| {
+        let w = (ui.available_width() - 44.0 - ui.spacing().item_spacing.x).max(0.0);
         input_box(ui, "password", w, value, "SSH 密码", !*show);
         let tip = if *show {
             "隐藏密码"
@@ -979,12 +982,8 @@ fn password_row(ui: &mut egui::Ui, value: &mut String, show: &mut bool) {
 
 fn path_row(ui: &mut egui::Ui, label: &str, id_salt: &str, value: &mut String, hint: &str) -> bool {
     let mut browse = false;
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(96.0, 26.0),
-            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(12.0)),
-        );
-        let w = (ui.available_width() - 56.0).max(140.0);
+    field_row(ui, label, |ui| {
+        let w = (ui.available_width() - 44.0 - ui.spacing().item_spacing.x).max(0.0);
         input_box(ui, id_salt, w, value, hint, false);
         if icon_btn(
             ui,

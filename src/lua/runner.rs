@@ -8,10 +8,10 @@ use eframe::egui;
 use mlua::{HookTriggers, Lua, VmState};
 use tokio::sync::{oneshot, watch};
 
+use super::api::{HostContext, register_host_apis};
 use crate::config::AppConfig;
 pub use crate::echo_buffer::CancelSignal;
-use crate::lua_api::{HostContext, register_host_apis};
-use crate::ssh_session::SessionBridge;
+use crate::ssh::session::SessionBridge;
 
 const HOOK_INSTRUCTION_STEP: u32 = 200;
 const MAX_LUA_LOG_ENTRIES: usize = 500;

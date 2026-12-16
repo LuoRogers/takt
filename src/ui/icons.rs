@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
 
-use crate::ui::top_bar::{BG_HOVER, TEXT_MUTED, TEXT_PRIMARY};
+use crate::ui::window::top_bar::{BG_HOVER, TEXT_MUTED, TEXT_PRIMARY};
 
 pub fn icon_btn(
     ui: &mut egui::Ui,

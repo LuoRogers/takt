@@ -4,15 +4,13 @@ use eframe::egui::{
 };
 
 use crate::ui::terminal::BG_CANVAS;
-use crate::ui::top_bar::{BG_BAR, BG_HOVER, TEXT_MUTED, TEXT_PRIMARY};
+use crate::ui::window::top_bar::{BG_BAR, BG_HOVER, TEXT_MUTED, TEXT_PRIMARY};
 
 pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x1C, 0x20, 0x27);
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x22, 0x26, 0x2E);
 pub const BORDER_INPUT: Color32 = Color32::from_rgb(0x2B, 0x31, 0x3C);
 pub const BORDER_POPOVER: Color32 = Color32::from_rgb(0x30, 0x37, 0x44);
 pub const BORDER_FOCUS: Color32 = Color32::from_rgb(0x46, 0x86, 0xBA);
-pub const ACCENT_BTN_BG: Color32 = Color32::from_rgb(0x25, 0x56, 0x80);
-pub const ACCENT_BTN_HOVER: Color32 = Color32::from_rgb(0x2E, 0x67, 0x97);
 pub const DANGER_BG: Color32 = Color32::from_rgb(0x3B, 0x1E, 0x22);
 
 pub fn popover_frame(margin: i8) -> Frame {
@@ -67,27 +65,28 @@ pub fn primary_btn(ui: &mut egui::Ui, label: &str, min_size: [f32; 2]) -> egui::
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font_id, Color32::WHITE);
-    let final_size = Vec2::new(size.x.max(galley.size().x + 22.0), size.y);
+    let final_size = Vec2::new(
+        size.x.max(galley.size().x + 22.0).min(ui.available_width()),
+        size.y,
+    );
     let (rect, resp) = ui.allocate_exact_size(final_size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let bg = if resp.hovered() {
-        ACCENT_BTN_HOVER
+    let bg = if resp.hovered() && ui.is_enabled() {
+        SURFACE_ELEVATED
     } else {
-        ACCENT_BTN_BG
+        BG_HOVER
     };
     ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(5),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x61, 0xAF, 0xEF, 90)),
-        StrokeKind::Inside,
-    );
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::proportional(12.0),
-        Color32::WHITE,
+        if ui.is_enabled() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        },
     );
     resp
 }
@@ -121,11 +120,17 @@ pub fn toggle_switch(ui: &mut egui::Ui, value: &mut bool, label: &str, accent: C
             .max_rect(row_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    row_ui.label(
-        RichText::new(label)
-            .color(if *value { TEXT_PRIMARY } else { TEXT_MUTED })
-            .size(12.0),
-    );
+    row_ui
+        .add_sized(
+            Vec2::new((avail_w - 38.0).max(0.0), 24.0),
+            egui::Label::new(
+                RichText::new(label)
+                    .color(if *value { TEXT_PRIMARY } else { TEXT_MUTED })
+                    .size(12.0),
+            )
+            .truncate(),
+        )
+        .on_hover_text(label);
 
     let track_size = Vec2::new(30.0, 16.0);
     let track_rect = Rect::from_min_size(
@@ -168,26 +173,26 @@ pub fn toggle_switch(ui: &mut egui::Ui, value: &mut bool, label: &str, accent: C
 }
 
 pub fn segmented_two(ui: &mut egui::Ui, left: &str, right: &str, is_right: &mut bool) {
+    let item_width = ((ui.available_width() - 6.0) * 0.5).clamp(0.0, 54.0);
     Frame::NONE
         .fill(BG_BAR)
-        .stroke(Stroke::new(1.0, BORDER_INPUT))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if seg_item(ui, left, !*is_right).clicked() {
+                if seg_item(ui, left, !*is_right, item_width).clicked() {
                     *is_right = false;
                 }
-                if seg_item(ui, right, *is_right).clicked() {
+                if seg_item(ui, right, *is_right, item_width).clicked() {
                     *is_right = true;
                 }
             });
         });
 }
 
-fn seg_item(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(54.0, 20.0), Sense::click());
+fn seg_item(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if active {
         ui.painter()

@@ -36,7 +36,7 @@ pub enum TransferStatus {
     ConnectionClosed,
     DisconnectRequested,
     ShutdownRequested,
-    DeferredCmd(Box<crate::ssh_session::UiCmd>),
+    DeferredCmd(Box<crate::ssh::session::UiCmd>),
 }
 
 impl TransferOutcome {
@@ -279,10 +279,10 @@ pub fn compute_short_sha256(path: &Path) -> Result<String, String> {
 }
 
 pub(crate) async fn dispatch_zmodem(
-    w: &mut crate::ssh_transport::WorkerCtx,
-    conn: &mut crate::ssh_transport::ActiveConnection,
-    cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ssh_session::UiCmd>,
-    last_params: Option<&mut crate::ssh_session::ConnectParams>,
+    w: &mut crate::ssh::transport::WorkerCtx,
+    conn: &mut crate::ssh::transport::ActiveConnection,
+    cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ssh::session::UiCmd>,
+    last_params: Option<&mut crate::ssh::session::ConnectParams>,
     trigger: ZmodemTrigger,
     initial_bytes: &[u8],
 ) -> TransferOutcome {
@@ -295,8 +295,8 @@ pub(crate) async fn dispatch_zmodem(
 
     let mut on_progress = move |progress: TransferProgress| {
         if tx
-            .send(crate::ssh_session::SessionSnapshot {
-                state: crate::ssh_session::SessionState::Connected,
+            .send(crate::ssh::session::SessionSnapshot {
+                state: crate::ssh::session::SessionState::Connected,
                 target: target.clone(),
                 username: username.clone(),
                 connected_epoch,
@@ -321,7 +321,7 @@ pub(crate) async fn dispatch_zmodem(
                 Some((name, tx)) => (name, Some(tx)),
                 None => (None, None),
             };
-            let outcome = crate::zmodem_bridge::run_zmodem_receive(
+            let outcome = super::bridge::run_zmodem_receive(
                 conn,
                 &w.term,
                 cmd_rx,
@@ -347,7 +347,7 @@ pub(crate) async fn dispatch_zmodem(
                 None => (None, None),
             };
             let cfg = w.transfer_cfg.clone();
-            let outcome = crate::zmodem_bridge::run_zmodem_send(
+            let outcome = super::bridge::run_zmodem_send(
                 conn,
                 &w.term,
                 cmd_rx,

@@ -2,14 +2,12 @@
 
 mod commands;
 mod config;
+mod connections;
 mod echo_buffer;
-mod lua_api;
-mod lua_runner;
-mod ssh_session;
-mod ssh_transport;
+mod lua;
+mod ssh;
 mod ui;
-mod zmodem_bridge;
-mod zmodem_util;
+mod zmodem;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +17,7 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Stroke,
 
 use crate::commands::{COMMANDS_FILE_NAME, load_or_init as load_or_init_commands};
 use crate::config::{AppConfig, CONFIG_FILE_NAME, load_or_init};
+use crate::connections::{CONNECTIONS_FILE_NAME, load_or_init as load_or_init_connections};
 use crate::ui::app::{BG_BAR, BG_HOVER, TaktApp};
 use crate::ui::terminal::BG_CANVAS;
 
@@ -36,6 +35,16 @@ fn main() -> eframe::Result {
     };
 
     let commands = match load_or_init_commands(Path::new(COMMANDS_FILE_NAME)) {
+        Ok(list) => list,
+        Err(err) => {
+            if startup_error.is_none() {
+                startup_error = Some(err);
+            }
+            Vec::new()
+        }
+    };
+
+    let connections = match load_or_init_connections(Path::new(CONNECTIONS_FILE_NAME)) {
         Ok(list) => list,
         Err(err) => {
             if startup_error.is_none() {
@@ -72,6 +81,7 @@ fn main() -> eframe::Result {
                 cc.egui_ctx.clone(),
                 config,
                 commands,
+                connections,
                 startup_error,
             )))
         }),

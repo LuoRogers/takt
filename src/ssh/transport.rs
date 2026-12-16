@@ -12,10 +12,10 @@ use russh::client;
 use russh::{Channel, ChannelMsg};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::session::{ConnectParams, SessionSnapshot, SessionState, UiCmd};
 use crate::config::TransferConfig;
 use crate::echo_buffer::{CancelSignal, EchoBuffer};
-use crate::ssh_session::{ConnectParams, SessionSnapshot, SessionState, UiCmd};
-use crate::zmodem_util::{ZmodemTrigger, split_sniff_chunk};
+use crate::zmodem::util::{ZmodemTrigger, split_sniff_chunk};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecResult {
@@ -108,6 +108,7 @@ pub(crate) struct WorkerCtx {
     pub snapshot_tx: watch::Sender<SessionSnapshot>,
     pub throttle: RepaintThrottle,
     pub term: SharedTerm,
+    pub term_generation: Arc<AtomicU64>,
     pub echo: Arc<EchoBuffer>,
     pub parser: ansi::Processor,
     pub transfer_cfg: TransferConfig,
@@ -130,7 +131,13 @@ pub(crate) fn sniff_and_feed(
 ) -> Option<(ZmodemTrigger, Vec<u8>)> {
     let (to_term, trigger) = split_sniff_chunk(pending, chunk);
     if !to_term.is_empty() {
-        process_incoming_bytes(&w.term, &w.echo, &mut w.parser, &to_term);
+        process_incoming_bytes(
+            &w.term,
+            &w.term_generation,
+            &w.echo,
+            &mut w.parser,
+            &to_term,
+        );
         w.throttle.notify();
     }
     trigger
@@ -138,6 +145,7 @@ pub(crate) fn sniff_and_feed(
 
 pub(crate) fn process_incoming_bytes(
     term: &SharedTerm,
+    term_generation: &AtomicU64,
     echo: &EchoBuffer,
     parser: &mut ansi::Processor,
     bytes: &[u8],
@@ -145,6 +153,7 @@ pub(crate) fn process_incoming_bytes(
     echo.push_bytes(bytes);
     let mut guard = lock_term(term);
     parser.advance(&mut *guard, bytes);
+    term_generation.fetch_add(1, Ordering::Release);
 }
 
 pub(crate) fn publish_snapshot(w: &mut WorkerCtx, snapshot: SessionSnapshot) -> bool {
@@ -713,5 +722,37 @@ async fn close_exec_channel(channel: &Channel<client::Msg>) {
         Ok(Ok(())) => {}
         Ok(Err(err)) => eprintln!("SSH exec channel close error: {err}"),
         Err(_) => eprintln!("SSH exec channel close timed out"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use alacritty_terminal::term::{Config as TermConfig, Term};
+    use alacritty_terminal::vte::ansi;
+    use tokio::sync::mpsc;
+
+    use super::{EchoBuffer, TermEventProxy, TermSize, process_incoming_bytes};
+
+    #[test]
+    fn incoming_bytes_advance_term_generation() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let term = std::sync::Arc::new(Mutex::new(Term::new(
+            TermConfig::default(),
+            &TermSize { cols: 20, rows: 3 },
+            TermEventProxy { cmd_tx },
+        )));
+        let echo = std::sync::Arc::new(EchoBuffer::new());
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        let generation = AtomicU64::new(0);
+
+        echo.mark();
+        process_incoming_bytes(&term, &generation, &echo, &mut parser, b"hello");
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+        process_incoming_bytes(&term, &generation, &echo, &mut parser, b" world");
+        assert_eq!(generation.load(Ordering::Acquire), 2);
+        assert_eq!(echo.read_since_mark(), "hello world");
     }
 }

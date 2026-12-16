@@ -5,23 +5,24 @@ use eframe::egui::{
     Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
+use super::editor::{CmdEditorDraft, EditorOutcome, show_inline_editor};
 use crate::commands::{Action, CommandItem, collect_groups, duplicate_command, filter_commands};
-use crate::ui::cmd_editor::{CmdEditorDraft, EditorOutcome, show_inline_editor};
 use crate::ui::icons::{
     icon_btn, paint_broadcast, paint_chevron_down, paint_chevron_up, paint_cross, paint_dots_h,
     paint_plus, paint_search, paint_star,
 };
 use crate::ui::terminal::BG_CANVAS;
-use crate::ui::top_bar::{
-    BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
-    TEXT_MUTED, TEXT_PRIMARY,
-};
 use crate::ui::widgets::{
     BORDER_INPUT, BORDER_SUBTLE, hairline_h, input_frame, menu_item, pulse_alpha,
+};
+use crate::ui::window::top_bar::{
+    BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
 
 const DRAWER_DEFAULT_WIDTH: f32 = 288.0;
 const ROW_HEIGHT: f32 = 31.0;
+const ROW_TOOLS_WIDTH: f32 = 58.0;
 
 pub struct CmdPanelState {
     pub open: bool,
@@ -69,12 +70,14 @@ pub enum CmdPanelAction {
         old_name: String,
         new_name: String,
     },
+    NoConnection,
     ReturnFocusToTerminal,
 }
 
 pub struct CmdPanelOutput {
     pub action: CmdPanelAction,
     pub hover_preview: Option<String>,
+    pub return_focus_terminal: bool,
 }
 
 pub fn show_cmd_panel(
@@ -82,10 +85,13 @@ pub fn show_cmd_panel(
     commands: &[CommandItem],
     state: &mut CmdPanelState,
     running_lua: Option<&Path>,
+    current_target: Option<&str>,
+    connected_targets: &[String],
 ) -> CmdPanelOutput {
     let mut output = CmdPanelOutput {
         action: CmdPanelAction::None,
         hover_preview: None,
+        return_focus_terminal: false,
     };
 
     if let Some(g) = state.selected_group.as_deref()
@@ -95,13 +101,6 @@ pub fn show_cmd_panel(
     }
 
     let groups = collect_groups(commands);
-    let filtered = filter_commands(commands, state.selected_group.as_deref(), &state.search);
-    if filtered.is_empty() {
-        state.selected_idx = 0;
-    } else if state.selected_idx >= filtered.len() {
-        state.selected_idx = filtered.len() - 1;
-    }
-
     let frame = Frame::NONE
         .fill(BG_BAR)
         .inner_margin(Margin::symmetric(12, 10));
@@ -115,33 +114,74 @@ pub fn show_cmd_panel(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 9.0;
 
-            let (search_action, search_focused) = show_search_bar(ui, state, &filtered);
+            if state.editor.is_some() {
+                state.focus_search_next = false;
+                let mut editor_outcome = EditorOutcome::None;
+                ScrollArea::vertical()
+                    .id_salt("takt_cmd_editor_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(draft) = state.editor.as_mut() {
+                            editor_outcome = show_inline_editor(ui, draft, &groups);
+                        }
+                    });
+                match editor_outcome {
+                    EditorOutcome::None => {}
+                    EditorOutcome::Save(idx, item) => {
+                        output.action = CmdPanelAction::Upsert(idx, item);
+                    }
+                    EditorOutcome::Delete(idx) => {
+                        output.action = CmdPanelAction::Delete(idx);
+                    }
+                    EditorOutcome::Close => {
+                        state.editor = None;
+                        output.return_focus_terminal = true;
+                    }
+                }
+                return;
+            }
+
+            let can_execute = if state.broadcast {
+                !connected_targets.is_empty()
+            } else {
+                current_target.is_some()
+            };
+            let (search_action, search_focused, scroll_selected) =
+                show_search_bar(ui, commands, state, can_execute);
             if !matches!(search_action, CmdPanelAction::None) {
                 output.action = search_action;
             }
 
-            let grp_action = show_group_and_tools_row(ui, commands, &groups, filtered.len(), state);
+            let filtered_len =
+                filter_commands(commands, state.selected_group.as_deref(), &state.search).len();
+            let grp_action = show_group_and_tools_row(
+                ui,
+                commands,
+                &groups,
+                filtered_len,
+                state,
+                current_target,
+                connected_targets,
+            );
             if !matches!(grp_action, CmdPanelAction::None) {
                 output.action = grp_action;
             }
 
-            if let Some(draft) = state.editor.as_mut() {
-                match show_inline_editor(ui, draft, &groups) {
-                    EditorOutcome::None => {}
-                    EditorOutcome::Save(idx, item) => {
-                        output.action = CmdPanelAction::Upsert(idx, item);
-                        state.editor = None;
-                    }
-                    EditorOutcome::Delete(idx) => {
-                        output.action = CmdPanelAction::Delete(idx);
-                        state.editor = None;
-                    }
-                    EditorOutcome::Close => state.editor = None,
-                }
-            }
-
             hairline_h(ui);
 
+            let filtered =
+                filter_commands(commands, state.selected_group.as_deref(), &state.search);
+            state.selected_idx = state.selected_idx.min(filtered.len().saturating_sub(1));
+            let can_execute = if state.broadcast {
+                !connected_targets.is_empty()
+            } else {
+                current_target.is_some()
+            };
+            if search_focused {
+                output.hover_preview = filtered
+                    .get(state.selected_idx)
+                    .map(|(_, item)| item.preview_text());
+            }
             let allow_reorder = state.search.trim().is_empty();
             ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -180,11 +220,13 @@ pub fn show_cmd_panel(
                             *orig_idx,
                             item,
                             selected,
+                            selected && scroll_selected,
                             is_running,
                             allow_reorder,
+                            can_execute,
                             state,
                         );
-                        if hovered {
+                        if hovered && !search_focused {
                             output.hover_preview = Some(item.preview_text());
                         }
                         if !matches!(row_action, CmdPanelAction::None) {
@@ -208,13 +250,15 @@ pub fn show_cmd_panel(
 
 fn show_search_bar(
     ui: &mut egui::Ui,
+    commands: &[CommandItem],
     state: &mut CmdPanelState,
-    filtered: &[(usize, &CommandItem)],
-) -> (CmdPanelAction, bool) {
+    can_execute: bool,
+) -> (CmdPanelAction, bool, bool) {
     let mut action = CmdPanelAction::None;
     let edit_id = Id::new("takt_cmd_search_input");
     let focused_before = ui.ctx().memory(|m| m.has_focus(edit_id));
     let mut is_focused = focused_before;
+    let mut scroll_selected = false;
 
     input_frame(BG_CANVAS, focused_before, 5, Margin::symmetric(8, 5)).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -230,7 +274,7 @@ fn show_search_bar(
                 },
             );
 
-            let avail_w = (ui.available_width() - 48.0).max(70.0);
+            let avail_w = (ui.available_width() - 48.0).max(24.0);
             let edit = TextEdit::singleline(&mut state.search)
                 .id(edit_id)
                 .frame(Frame::NONE)
@@ -243,29 +287,51 @@ fn show_search_bar(
             if state.focus_search_next {
                 resp.request_focus();
                 state.focus_search_next = false;
+                scroll_selected = true;
+            }
+            if resp.changed() {
+                state.selected_idx = 0;
+                scroll_selected = true;
             }
 
+            let filtered =
+                filter_commands(commands, state.selected_group.as_deref(), &state.search);
+            state.selected_idx = state.selected_idx.min(filtered.len().saturating_sub(1));
             is_focused = resp.has_focus();
             if is_focused {
-                if ui.input(|i| i.key_pressed(Key::ArrowDown)) && !filtered.is_empty() {
+                if !filtered.is_empty()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown))
+                {
                     state.selected_idx = (state.selected_idx + 1) % filtered.len();
-                } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) && !filtered.is_empty() {
+                    scroll_selected = true;
+                } else if !filtered.is_empty()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp))
+                {
                     state.selected_idx = state
                         .selected_idx
                         .checked_sub(1)
                         .unwrap_or(filtered.len() - 1);
-                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    state.search.clear();
-                    state.selected_idx = 0;
-                    resp.surrender_focus();
-                    action = CmdPanelAction::ReturnFocusToTerminal;
+                    scroll_selected = true;
                 }
             }
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                if let Some((orig_idx, _)) = filtered.get(state.selected_idx) {
+            if (focused_before || resp.lost_focus())
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                state.search.clear();
+                state.selected_idx = 0;
+                resp.surrender_focus();
+                action = CmdPanelAction::ReturnFocusToTerminal;
+            }
+            if resp.lost_focus()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
+            {
+                if can_execute && let Some((orig_idx, _)) = filtered.get(state.selected_idx) {
                     action = CmdPanelAction::Execute(*orig_idx);
-                } else {
+                } else if filtered.is_empty() {
                     action = CmdPanelAction::ReturnFocusToTerminal;
+                } else {
+                    action = CmdPanelAction::NoConnection;
+                    resp.request_focus();
                 }
             }
 
@@ -304,15 +370,18 @@ fn show_search_bar(
         });
     });
 
-    (action, is_focused)
+    (action, is_focused, scroll_selected)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_group_and_tools_row(
     ui: &mut egui::Ui,
     commands: &[CommandItem],
     groups: &[String],
     filtered_len: usize,
     state: &mut CmdPanelState,
+    current_target: Option<&str>,
+    connected_targets: &[String],
 ) -> CmdPanelAction {
     let mut action = CmdPanelAction::None;
     ui.vertical(|ui| {
@@ -324,30 +393,57 @@ fn show_group_and_tools_row(
             } else {
                 format!("筛选 {filtered_len} / {}", commands.len())
             };
-            ui.label(
-                RichText::new(header_text)
-                    .color(COLOR_IDLE)
-                    .size(11.0)
-                    .strong(),
-            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
-                let bc_tip = if state.broadcast {
-                    "群发已开启（点击关闭）"
+                let scope_text = if state.broadcast {
+                    format!("群发 {}", connected_targets.len())
                 } else {
-                    "群发至所有已连接标签"
+                    "当前".to_string()
                 };
-                if icon_btn(
-                    ui,
-                    Vec2::new(24.0, 22.0),
-                    state.broadcast,
-                    TEXT_MUTED,
-                    COLOR_CONNECTING,
-                    paint_broadcast,
-                )
-                .on_hover_text(bc_tip)
-                .clicked()
+                let scope_tip = if state.broadcast {
+                    if connected_targets.is_empty() {
+                        "群发 · 无已连接目标".to_string()
+                    } else {
+                        format!(
+                            "群发 · {} 台\n{}",
+                            connected_targets.len(),
+                            connected_targets.join("\n")
+                        )
+                    }
+                } else {
+                    current_target.map_or_else(
+                        || "当前标签未连接\n点击切换群发".to_string(),
+                        |target| format!("当前 · {target}\n点击切换群发"),
+                    )
+                };
+                let scope_color = if state.broadcast {
+                    COLOR_CONNECTING
+                } else {
+                    TEXT_MUTED
+                };
+                let scope_icon_id = Id::new("takt_cmd_scope_icon");
+                let scope = Button::new((
+                    egui::Atom::custom(scope_icon_id, Vec2::splat(14.0)),
+                    RichText::new(scope_text).color(scope_color).size(11.0),
+                ))
+                .fill(if state.broadcast {
+                    BG_HOVER
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4))
+                .min_size(Vec2::new(72.0, 22.0))
+                .atom_ui(ui);
+                if let Some(rect) = scope.rect(scope_icon_id) {
+                    paint_broadcast(ui.painter(), rect.center(), scope_color);
+                }
+                if scope
+                    .response
+                    .on_hover_text(scope_tip)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
                 {
                     state.broadcast = !state.broadcast;
                 }
@@ -367,12 +463,22 @@ fn show_group_and_tools_row(
                         state.selected_group.as_deref(),
                     ));
                 }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(header_text)
+                            .color(COLOR_IDLE)
+                            .size(11.0)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
             });
         });
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-            if group_capsule(ui, "全部", state.selected_group.is_none())
+            let max_group_width = ui.available_width();
+            if group_capsule(ui, "全部", state.selected_group.is_none(), max_group_width)
                 .on_hover_text(format!("全部 · {} 条命令", commands.len()))
                 .clicked()
             {
@@ -382,7 +488,7 @@ fn show_group_and_tools_row(
             for group in groups {
                 let active = state.selected_group.as_deref() == Some(group.as_str());
                 let count = commands.iter().filter(|c| c.group == *group).count();
-                let resp = group_capsule(ui, group, active)
+                let resp = group_capsule(ui, group, active, max_group_width)
                     .on_hover_text(format!("{group} · {count} 条（右键可重命名/新建）"));
                 if resp.clicked() {
                     state.selected_group = Some(group.clone());
@@ -396,6 +502,7 @@ fn show_group_and_tools_row(
                     }
                     if menu_item(ui, "重命名分组", TEXT_PRIMARY, 132.0).clicked() {
                         state.renaming_group = Some((group.clone(), group.clone()));
+                        ui.memory_mut(|m| m.request_focus(Id::new("takt_group_rename")));
                         ui.close();
                     }
                 });
@@ -406,16 +513,21 @@ fn show_group_and_tools_row(
             let mut keep = true;
             input_frame(BG_CANVAS, true, 4, Margin::symmetric(6, 4)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 84.0).max(70.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    // Panel remembers content width, so every pixel reserved here must match.
+                    let w = (ui.available_width() - 36.0 - 34.0 - 12.0).max(24.0);
                     let resp = ui.add(
                         TextEdit::singleline(&mut draft_name)
+                            .id(Id::new("takt_group_rename"))
                             .frame(Frame::NONE)
                             .desired_width(w)
                             .font(egui::FontId::proportional(11.5))
                             .text_color(TEXT_PRIMARY),
                     );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    let esc = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+                    let enter = resp.lost_focus()
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                    let esc = (resp.has_focus() || resp.lost_focus())
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
                     if esc {
                         keep = false;
                     } else if enter
@@ -473,12 +585,12 @@ fn flat_btn(
     .on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn group_capsule(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+fn group_capsule(ui: &mut egui::Ui, label: &str, active: bool, max_width: f32) -> egui::Response {
     let font_id = egui::FontId::proportional(11.5);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font_id, TEXT_PRIMARY);
-    let size = Vec2::new(galley.size().x + 16.0, 22.0);
+    let size = Vec2::new((galley.size().x + 16.0).min(max_width), 22.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let hovered = resp.hovered();
@@ -506,13 +618,16 @@ fn group_capsule(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_string(),
         egui::FontId::proportional(11.5),
         fg,
     );
+    job.wrap.max_width = (rect.width() - 16.0).max(0.0);
+    job.wrap.max_rows = 1;
+    let galley = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, fg);
     resp
 }
 
@@ -523,20 +638,22 @@ fn show_command_row(
     orig_idx: usize,
     item: &CommandItem,
     kb_selected: bool,
+    scroll_selected: bool,
     is_running: bool,
     allow_reorder: bool,
+    can_execute: bool,
     state: &mut CmdPanelState,
 ) -> (CmdPanelAction, bool) {
     let avail_w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, ROW_HEIGHT), Sense::click());
-    if kb_selected {
+    if scroll_selected {
         resp.scroll_to_me(None);
     }
     let row_hovered = ui
         .ctx()
         .input(|i| i.pointer.hover_pos())
         .is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
-    if row_hovered {
+    if row_hovered && can_execute {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
@@ -560,7 +677,11 @@ fn show_command_row(
     let cur_group = state.selected_group.clone();
 
     resp.context_menu(|ui| {
-        if menu_item(ui, "执行", TEXT_PRIMARY, 124.0).clicked() {
+        if ui
+            .add_enabled_ui(can_execute, |ui| menu_item(ui, "执行", TEXT_PRIMARY, 124.0))
+            .inner
+            .clicked()
+        {
             action = CmdPanelAction::Execute(orig_idx);
             ui.close();
         }
@@ -619,8 +740,8 @@ fn show_command_row(
             }
         }
         ui.separator();
-        if menu_item(ui, "删除", COLOR_ERROR, 124.0).clicked() {
-            action = CmdPanelAction::Delete(orig_idx);
+        if menu_item(ui, "删除…", COLOR_ERROR, 124.0).clicked() {
+            state.editor = Some(CmdEditorDraft::from_item_for_delete(orig_idx, item));
             ui.close();
         }
     });
@@ -685,21 +806,15 @@ fn show_command_row(
         dot_color,
     );
 
-    let name_color = if row_hovered || kb_selected || is_running {
+    let name_color = if !can_execute {
+        TEXT_MUTED
+    } else if row_hovered || kb_selected || is_running {
         TEXT_PRIMARY
     } else {
         Color32::from_rgb(0xC9, 0xD1, 0xD9)
     };
-    let tools_w = if row_hovered {
-        if allow_reorder { 58.0 } else { 20.0 }
-    } else if is_running || is_lua || rz_count > 0 {
-        34.0
-    } else {
-        0.0
-    };
     let name_left = child_ui.cursor().min.x;
-    let name_right =
-        (inner_rect.max.x - tools_w - if tools_w > 0.0 { 4.0 } else { 0.0 }).max(name_left + 20.0);
+    let name_right = (inner_rect.max.x - ROW_TOOLS_WIDTH - 4.0).max(name_left + 20.0);
     let name_rect = Rect::from_min_max(
         Pos2::new(name_left, inner_rect.min.y),
         Pos2::new(name_right, inner_rect.max.y),
@@ -709,12 +824,17 @@ fn show_command_row(
             .max_rect(name_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
+    let mut tip = format!("{}\n{}", item.name, item.preview_text());
+    if !can_execute {
+        tip.push_str("\n当前范围没有已连接会话");
+    }
     name_ui
-        .add(egui::Label::new(RichText::new(&item.name).color(name_color).size(12.5)).truncate());
+        .add(egui::Label::new(RichText::new(&item.name).color(name_color).size(12.5)).truncate())
+        .on_hover_text(tip);
 
-    if tools_w > 0.0 {
+    {
         let tools_rect = Rect::from_min_max(
-            Pos2::new(inner_rect.max.x - tools_w, inner_rect.min.y),
+            Pos2::new(inner_rect.max.x - ROW_TOOLS_WIDTH, inner_rect.min.y),
             inner_rect.max,
         );
         let mut tools_ui = child_ui.new_child(
@@ -771,6 +891,10 @@ fn show_command_row(
             mini_tag(&mut tools_ui, &format!("↑{rz_count}"), COLOR_CYAN);
         } else if is_lua {
             mini_tag(&mut tools_ui, "LUA", COLOR_CYAN);
+        } else if matches!(&item.action, Action::Send { enter: false, .. }) {
+            mini_tag(&mut tools_ui, "填入", TEXT_MUTED);
+        } else {
+            mini_tag(&mut tools_ui, "↵", COLOR_ONLINE);
         }
     }
 
@@ -786,7 +910,11 @@ fn show_command_row(
         } else if edit_clicked {
             state.editor = Some(CmdEditorDraft::from_item(orig_idx, item));
         } else if resp.clicked() {
-            action = CmdPanelAction::Execute(orig_idx);
+            action = if can_execute {
+                CmdPanelAction::Execute(orig_idx)
+            } else {
+                CmdPanelAction::NoConnection
+            };
         }
     }
 

@@ -4,16 +4,16 @@ use eframe::egui::{
 };
 
 use crate::config::{GridConfig, TerminalConfig};
-use crate::ssh_session::SessionState;
+use crate::ssh::session::SessionState;
 use crate::ui::icons::{paint_cross, paint_expand, paint_plus};
 use crate::ui::session_actions::TabSession;
 use crate::ui::terminal::{BG_CANVAS, TerminalRenderOpts};
-use crate::ui::top_bar::{
+use crate::ui::widgets::{BORDER_FOCUS, BORDER_SUBTLE, DANGER_BG, pulse_alpha};
+use crate::ui::window::top_bar::{
     BG_BAR, BG_HOVER, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, TEXT_MUTED,
     TEXT_PRIMARY, tab_dot_color,
 };
-use crate::ui::widgets::{BORDER_FOCUS, BORDER_SUBTLE, DANGER_BG, pulse_alpha};
-use crate::zmodem_bridge::{TransferDirection, TransferProgress};
+use crate::zmodem::bridge::{TransferDirection, TransferProgress};
 
 pub const GRID_PAGE_SIZE: usize = 9;
 const PANE_HEADER_HEIGHT: f32 = 22.0;
@@ -87,6 +87,7 @@ pub fn show_grid_view(
     active_tab: usize,
     page_info: GridPage,
     ip_prefix: &str,
+    default_port: u16,
     term_cfg: &TerminalConfig,
     grid_cfg: &GridConfig,
     broadcast: bool,
@@ -114,8 +115,8 @@ pub fn show_grid_view(
     let inner_grid = grid_rect.shrink(outer_pad);
     let total_gap_x = gap * (cols.saturating_sub(1) as f32);
     let total_gap_y = gap * (rows.saturating_sub(1) as f32);
-    let cell_w = ((inner_grid.width() - total_gap_x) / cols as f32).max(40.0);
-    let cell_h = ((inner_grid.height() - total_gap_y) / rows as f32).max(40.0);
+    let cell_w = ((inner_grid.width() - total_gap_x) / cols as f32).max(0.0);
+    let cell_h = ((inner_grid.height() - total_gap_y) / rows as f32).max(0.0);
 
     let compact_font = visible_count >= 4;
     let cell_rect_for = |slot: usize| -> Rect {
@@ -143,9 +144,20 @@ pub fn show_grid_view(
         let snap = tab.session.snapshot();
         let is_connected = matches!(snap.state, SessionState::Connected);
         let broadcast_target = broadcast && is_connected;
-        let label = tab.label(ip_prefix);
+        let label = tab.label(ip_prefix, default_port);
+        let tooltip = tab.tooltip();
         let has_target = tab.host.is_some();
-        let micro_status = format_pane_micro_status(snap.transfer.as_ref(), tab.lua_run.is_some());
+        let lua_waiting = tab
+            .lua_run
+            .as_ref()
+            .is_some_and(|run| run.pending_confirm_message().is_some());
+        let micro_status = if lua_waiting {
+            Some("待确认".to_string())
+        } else if tab.lua_last_failed {
+            Some("失败".to_string())
+        } else {
+            format_pane_micro_status(snap.transfer.as_ref(), tab.lua_run.is_some())
+        };
 
         let header_rect = Rect::from_min_max(
             Pos2::new(cell_rect.min.x + 1.0, cell_rect.min.y + 1.0),
@@ -175,6 +187,7 @@ pub fn show_grid_view(
             tab_idx,
             header_rect,
             &label,
+            tooltip.as_deref(),
             &snap.state,
             has_target,
             is_active,
@@ -213,13 +226,6 @@ pub fn show_grid_view(
                 "空闲会话",
                 egui::FontId::proportional(12.5),
                 TEXT_MUTED,
-            );
-            body_ui.painter().text(
-                Pos2::new(idle_rect.center().x, idle_rect.center().y + 10.0),
-                egui::Align2::CENTER_CENTER,
-                "在顶栏输入目标连接 · 双击切回单标签",
-                egui::FontId::proportional(10.5),
-                COLOR_IDLE,
             );
             if idle_resp.double_clicked() {
                 output.action = GridAction::DrillDownTab(tab_idx);
@@ -328,6 +334,7 @@ fn show_pane_header(
     tab_idx: usize,
     rect: Rect,
     label: &str,
+    target: Option<&str>,
     state: &SessionState,
     has_target: bool,
     is_active: bool,
@@ -363,13 +370,7 @@ fn show_pane_header(
             .rect_filled(accent_bar, CornerRadius::same(1), COLOR_CYAN);
     }
 
-    let right_tools_w = if pane_hovered {
-        40.0
-    } else if broadcast_target {
-        36.0
-    } else {
-        0.0
-    };
+    let right_tools_w = 40.0;
     let click_rect = Rect::from_min_max(
         rect.min,
         Pos2::new(
@@ -383,7 +384,7 @@ fn show_pane_header(
             Id::new(("takt_grid_hdr", tab_idx)),
             Sense::click(),
         )
-        .on_hover_text("单击聚焦 · 双击放大单显")
+        .on_hover_text(target.unwrap_or("新标签"))
         .on_hover_cursor(CursorIcon::PointingHand);
     if header_resp.double_clicked() {
         action = GridAction::DrillDownTab(tab_idx);
@@ -418,6 +419,7 @@ fn show_pane_header(
             .id_salt(("takt_grid_hdr_ui", tab_idx))
             .layout(Layout::left_to_right(Align::Center)),
     );
+    hdr_ui.set_clip_rect(left_rect);
     hdr_ui.spacing_mut().item_spacing.x = 5.0;
 
     if tab_idx < 9 {
@@ -441,7 +443,9 @@ fn show_pane_header(
     } else {
         TEXT_MUTED
     };
-    hdr_ui.add(
+    let status_width = if micro_status.is_some() { 44.0 } else { 0.0 };
+    hdr_ui.add_sized(
+        Vec2::new((hdr_ui.available_width() - status_width).max(0.0), 20.0),
         egui::Label::new(
             RichText::new(label)
                 .color(title_color)

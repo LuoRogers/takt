@@ -5,8 +5,9 @@ use eframe::egui;
 
 use crate::commands::{Action, CommandItem};
 use crate::config::{AppConfig, TransferConfig, format_tab_label};
-use crate::lua_runner::{LuaLogBuffer, LuaRunHandle, new_lua_log_buffer};
-use crate::ssh_session::{SessionState, SshSessionHandle};
+use crate::connections::SavedConnection;
+use crate::lua::runner::{LuaLogBuffer, LuaRunHandle, new_lua_log_buffer};
+use crate::ssh::session::{SessionState, SshSessionHandle};
 use crate::ui::terminal::TerminalView;
 
 const INITIAL_COLS: u16 = 100;
@@ -16,13 +17,16 @@ pub struct TabSession {
     pub session: SshSessionHandle,
     pub terminal: TerminalView,
     pub host: Option<String>,
+    pub saved_connection: Option<SavedConnection>,
     pub last_notice_seq: u64,
     pub last_connected_epoch: u64,
     pub lua_run: Option<LuaRunHandle>,
     pub lua_log: LuaLogBuffer,
     pub lua_last_script: Option<String>,
     pub lua_last_failed: bool,
+    pub lua_last_stopped: bool,
     pub lua_log_open: bool,
+    pub lua_confirm_seen: bool,
     pub last_error: Option<String>,
 }
 
@@ -40,13 +44,16 @@ impl TabSession {
             session: SshSessionHandle::spawn(runtime, ctx, cols, rows, transfer_cfg),
             terminal: TerminalView::new(cols, rows),
             host: None,
+            saved_connection: None,
             last_notice_seq: 0,
             last_connected_epoch: 0,
             lua_run: None,
             lua_log: new_lua_log_buffer(),
             lua_last_script: None,
             lua_last_failed: false,
+            lua_last_stopped: false,
             lua_log_open: false,
+            lua_confirm_seen: false,
             last_error: None,
         }
     }
@@ -63,10 +70,55 @@ impl TabSession {
         self.host.is_none() && matches!(self.session.snapshot().state, SessionState::Disconnected)
     }
 
-    pub fn label(&self, ip_prefix: &str) -> String {
-        match &self.host {
-            Some(host) => format_tab_label(host, ip_prefix),
-            None => "新标签".to_string(),
+    pub fn label(&self, ip_prefix: &str, default_port: u16) -> String {
+        if let Some(saved) = &self.saved_connection {
+            let name = saved.name.trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+        let Some(host) = &self.host else {
+            return "新标签".to_string();
+        };
+        let mut label = format_tab_label(host, ip_prefix);
+        let port = self
+            .session
+            .snapshot()
+            .target
+            .as_deref()
+            .and_then(|target| target.rsplit_once(':'))
+            .and_then(|(_, port)| port.parse::<u16>().ok());
+        if let Some(port) = port
+            && port != default_port
+        {
+            label.push_str(&format!(":{port}"));
+        }
+        label
+    }
+
+    pub fn tooltip(&self) -> Option<String> {
+        let snap = self.session.snapshot();
+        let endpoint = match (snap.username.as_deref(), snap.target.as_deref()) {
+            (Some(user), Some(target)) => Some(format!("{user}@{target}")),
+            (_, Some(target)) => Some(target.to_string()),
+            _ => None,
+        };
+        if let Some(saved) = &self.saved_connection {
+            let name = saved.name.trim();
+            if !name.is_empty() {
+                return Some(match endpoint {
+                    Some(endpoint) => format!("{name} · {endpoint}"),
+                    None => name.to_string(),
+                });
+            }
+        }
+        endpoint
+    }
+
+    pub fn effective_config(&self, base: &AppConfig) -> AppConfig {
+        match &self.saved_connection {
+            Some(saved) => saved.effective_config(base),
+            None => base.clone(),
         }
     }
 
@@ -91,7 +143,9 @@ impl TabSession {
             .to_string();
         self.lua_last_script = Some(script_name);
         self.lua_last_failed = false;
+        self.lua_last_stopped = false;
         self.lua_log_open = true;
+        self.lua_confirm_seen = false;
         let handle = LuaRunHandle::spawn(
             runtime,
             ctx.clone(),
@@ -106,6 +160,9 @@ impl TabSession {
     pub fn stop_active(&mut self) -> Result<(), String> {
         if let Some(lua) = self.lua_run.take() {
             lua.stop();
+            self.lua_last_stopped = true;
+            self.lua_last_failed = false;
+            self.lua_confirm_seen = false;
         }
         self.session.cancel_transfer()
     }
@@ -129,8 +186,6 @@ pub fn poll_all_tabs(
         error: None,
         history_dirty: false,
     };
-    let login_script = config.connection.login_script.trim();
-
     for (idx, tab) in tabs.iter_mut().enumerate() {
         let snap = tab.session.snapshot();
 
@@ -138,8 +193,12 @@ pub fn poll_all_tabs(
         {
             tab.last_connected_epoch = snap.connected_epoch;
             tab.last_error = None;
-            if !login_script.is_empty() && tab.lua_run.is_none() {
-                tab.launch_lua(runtime, ctx, PathBuf::from(login_script), config);
+            if tab.lua_run.is_none() {
+                let effective = tab.effective_config(config);
+                let login_script = effective.connection.login_script.trim();
+                if !login_script.is_empty() {
+                    tab.launch_lua(runtime, ctx, PathBuf::from(login_script), &effective);
+                }
             }
         }
 
@@ -158,6 +217,7 @@ pub fn poll_all_tabs(
             }
             if let Some(finished) = lua.take_finished() {
                 tab.lua_run = None;
+                tab.lua_last_stopped = false;
                 match finished {
                     Ok(msg) => {
                         tab.lua_last_failed = false;
@@ -172,6 +232,14 @@ pub fn poll_all_tabs(
                 }
             }
         }
+        let pending_confirm = tab
+            .lua_run
+            .as_ref()
+            .is_some_and(|lua| lua.pending_confirm_message().is_some());
+        if pending_confirm && !tab.lua_confirm_seen {
+            tab.lua_log_open = true;
+        }
+        tab.lua_confirm_seen = pending_confirm;
     }
 
     result
@@ -254,7 +322,8 @@ pub fn dispatch_command(
                 let mut launched = 0usize;
                 for tab in tabs.iter_mut() {
                     if matches!(tab.session.snapshot().state, SessionState::Connected) {
-                        tab.launch_lua(runtime, ctx, script.clone(), config);
+                        let effective = tab.effective_config(config);
+                        tab.launch_lua(runtime, ctx, script.clone(), &effective);
                         launched += 1;
                     }
                 }
@@ -264,9 +333,63 @@ pub fn dispatch_command(
                     DispatchResult::Toast(format!("已群发脚本 ({launched})"))
                 }
             } else {
-                tabs[active_tab].launch_lua(runtime, ctx, script.clone(), config);
+                let effective = tabs[active_tab].effective_config(config);
+                tabs[active_tab].launch_lua(runtime, ctx, script.clone(), &effective);
                 DispatchResult::Ok
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TabSession;
+    use crate::config::{AppConfig, TransferConfig};
+    use crate::connections::SavedConnection;
+
+    #[test]
+    fn saved_connection_drives_tab_name_and_effective_session_config() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut tab = TabSession::new_default(
+            runtime.handle(),
+            eframe::egui::Context::default(),
+            TransferConfig::default(),
+        );
+        assert_eq!(tab.label("192.168.10.", 22), "新标签");
+
+        tab.host = Some("192.168.10.25".to_string());
+        assert_eq!(tab.label("192.168.10.", 22), ".25");
+        tab.saved_connection = Some(SavedConnection {
+            name: "CBOX".to_string(),
+            host: "192.168.10.25".to_string(),
+            port: Some(2222),
+            username: Some("admin".to_string()),
+            password: Some("device-secret".to_string()),
+            identity_file: Some("keys/cbox".to_string()),
+            login_script: Some("scripts/cbox.lua".to_string()),
+        });
+        assert_eq!(tab.label("192.168.10.", 22), "CBOX");
+
+        let base = AppConfig::default();
+        let effective = tab.effective_config(&base);
+        assert_eq!(effective.connection.default_port, 2222);
+        assert_eq!(effective.connection.username, "admin");
+        assert_eq!(effective.connection.password, "device-secret");
+        assert_eq!(effective.connection.identity_file, "keys/cbox");
+        assert_eq!(effective.connection.login_script, "scripts/cbox.lua");
+        assert_eq!(
+            effective.terminal, base.terminal,
+            "unrelated global settings stay inherited"
+        );
+
+        tab.saved_connection = None;
+        assert_eq!(tab.label("192.168.10.", 22), ".25");
+        assert_eq!(
+            tab.effective_config(&base).connection.password,
+            base.connection.password
+        );
     }
 }

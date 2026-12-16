@@ -11,12 +11,12 @@ use mlua::{Lua, MultiValue, Table, Value};
 use regex::Regex;
 use tokio::sync::{oneshot, watch};
 
-use crate::config::{AppConfig, IP_HISTORY_CSV_PATH};
-use crate::echo_buffer::CancelSignal;
-use crate::lua_runner::{
+use super::runner::{
     ConfirmSlot, LuaLogBuffer, LuaLogLevel, LuaUiState, PendingConfirm, push_lua_log,
 };
-use crate::ssh_session::{SessionBridge, SessionState};
+use crate::config::{AppConfig, IP_HISTORY_CSV_PATH};
+use crate::echo_buffer::CancelSignal;
+use crate::ssh::session::{SessionBridge, SessionState};
 
 static FS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 

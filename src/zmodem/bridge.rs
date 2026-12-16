@@ -8,13 +8,13 @@ use russh::ChannelMsg;
 use tokio::sync::mpsc;
 use zmodem2::{Action, Event, FileInfo, Position, Receiver, Sender};
 
-use crate::config::TransferConfig;
-use crate::ssh_session::{ConnectParams, UiCmd};
-use crate::ssh_transport::{ActiveConnection, SharedTerm, resize_term};
-use crate::zmodem_util::{
+use super::util::{
     SpeedTracker, TransferStatus, ZMODEM_CANCEL_SEQ, create_unique_file, sanitize_filename,
 };
-pub use crate::zmodem_util::{TransferDirection, TransferOutcome, TransferProgress};
+pub use super::util::{TransferDirection, TransferOutcome, TransferProgress};
+use crate::config::TransferConfig;
+use crate::ssh::session::{ConnectParams, UiCmd};
+use crate::ssh::transport::{ActiveConnection, SharedTerm, resize_term};
 
 const WIRE_TIMEOUT: Duration = Duration::from_secs(10);
 

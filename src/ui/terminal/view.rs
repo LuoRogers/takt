@@ -6,16 +6,15 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use eframe::egui::{self, CursorIcon, EventFilter, FontId, ImeEvent, Key, Pos2, Rect, Sense};
 
-use crate::config::{CursorStyle, TerminalConfig};
-use crate::ssh_session::{SshSessionHandle, lock_term};
-pub use crate::ui::term_codec::BG_CANVAS;
-use crate::ui::term_codec::{
-    MouseBtn, MouseEvent, encode_key, encode_mouse_event, format_paste_bytes,
+use super::codec::{MouseBtn, MouseEvent, encode_key, encode_mouse_event, format_paste_bytes};
+use super::render::{capture_snapshot, paint_snapshot};
+use super::search::{
+    TermSearchState, recompute_matches, show_scroll_bottom_pill, show_search_overlay,
 };
-use crate::ui::term_render::{capture_snapshot, paint_snapshot};
-use crate::ui::term_search::{TermSearchState, show_scroll_bottom_pill, show_search_overlay};
-use crate::ui::top_bar::{COLOR_ERROR, TEXT_MUTED, TEXT_PRIMARY};
+use crate::config::{CursorStyle, TerminalConfig};
+use crate::ssh::session::{SshSessionHandle, lock_term};
 use crate::ui::widgets::menu_item;
+use crate::ui::window::top_bar::{COLOR_ERROR, TEXT_MUTED, TEXT_PRIMARY};
 
 const PADDING_X: f32 = 12.0;
 const PADDING_Y: f32 = 10.0;
@@ -115,9 +114,12 @@ impl TerminalView {
     }
 
     pub fn clear_buffer(&self, session: &SshSessionHandle) {
-        let mut term = lock_term(session.term());
-        term.grid_mut().clear_history();
-        term.scroll_display(Scroll::Bottom);
+        {
+            let mut term = lock_term(session.term());
+            term.grid_mut().clear_history();
+            term.scroll_display(Scroll::Bottom);
+        }
+        session.bump_term_generation();
     }
 
     pub fn show(
@@ -165,10 +167,19 @@ impl TerminalView {
             outcome.activated = true;
         }
         if request_focus || pointer_activated {
+            ui.ctx()
+                .plugin::<egui::text_selection::LabelSelectionState>()
+                .lock()
+                .clear_selection();
             response.request_focus();
         }
 
-        let has_focus = opts.allow_keyboard && response.has_focus();
+        let label_selected = ui
+            .ctx()
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection();
+        let has_focus = opts.allow_keyboard && response.has_focus() && !label_selected;
         if has_focus {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
@@ -229,6 +240,7 @@ impl TerminalView {
                         if let Err(err) = session.resize(new_cols, new_rows) {
                             outcome.error = Some(err);
                         }
+                        session.bump_term_generation();
                     } else {
                         ui.ctx().request_repaint_after(RESIZE_DEBOUNCE - elapsed);
                     }
@@ -256,6 +268,17 @@ impl TerminalView {
 
         if has_focus {
             self.handle_keyboard(ui, session, &mut outcome);
+        }
+
+        if self.search.open {
+            let resized = !self.search.query.is_empty() && {
+                let term = lock_term(session.term());
+                self.search.seen_cols != term.columns()
+                    || self.search.seen_rows != term.screen_lines()
+            };
+            if resized || self.search.seen_generation != session.term_generation() {
+                recompute_matches(session, &mut self.search, false);
+            }
         }
 
         let snap = capture_snapshot(
@@ -774,13 +797,23 @@ impl TerminalView {
 
         let mut sent_sigint_this_frame = false;
         let mut to_send: Vec<u8> = Vec::new();
+        let copy_selection_requested =
+            ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt);
+        let ctrl_held = ui.input(|i| i.modifiers.ctrl);
 
         for event in events {
             match event {
                 egui::Event::Copy => {
-                    if !sent_sigint_this_frame {
+                    if copy_selection_requested {
+                        self.copy_selection(session, outcome);
+                    } else if !sent_sigint_this_frame {
                         to_send.push(0x03);
                         sent_sigint_this_frame = true;
+                    }
+                }
+                egui::Event::Cut => {
+                    if ctrl_held {
+                        to_send.push(0x18);
                     }
                 }
                 egui::Event::Paste(text) => {
@@ -802,7 +835,14 @@ impl TerminalView {
                     modifiers,
                     ..
                 } => {
+                    if self.search.open && key == Key::Escape {
+                        continue;
+                    }
                     if is_global_shortcut_key(key, modifiers) {
+                        continue;
+                    }
+                    if modifiers.ctrl && modifiers.shift && !modifiers.alt && key == Key::C {
+                        self.copy_selection(session, outcome);
                         continue;
                     }
                     if modifiers.shift && !modifiers.ctrl && !modifiers.alt {
@@ -867,7 +907,10 @@ impl TerminalView {
             .as_mut()
             .expect("clipboard initialized")
             .get_text()
-            .map_err(|err| format!("clipboard paste failed: {err}"))
+            .or_else(|err| match err {
+                arboard::Error::ContentNotAvailable => Ok(String::new()),
+                other => Err(format!("clipboard paste failed: {other}")),
+            })
     }
 }
 
@@ -936,9 +979,12 @@ fn pos_to_point(
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{Key, Modifiers};
+    use alacritty_terminal::vte::ansi::Processor;
+    use eframe::egui::{self, Key, Modifiers, Pos2, Rect, Vec2};
 
-    use super::is_global_shortcut_key;
+    use super::{TerminalView, is_global_shortcut_key, lock_term};
+    use crate::config::{TerminalConfig, TransferConfig};
+    use crate::ssh::session::SshSessionHandle;
 
     #[test]
     fn global_shortcut_filter_matches_app_modifier_rules() {
@@ -952,5 +998,69 @@ mod tests {
         ));
         assert!(!is_global_shortcut_key(Key::F11, Modifiers::CTRL));
         assert!(is_global_shortcut_key(Key::F11, Modifiers::SHIFT));
+    }
+
+    fn render_frame(
+        ctx: &egui::Context,
+        view: &mut TerminalView,
+        session: &SshSessionHandle,
+        cfg: &TerminalConfig,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = view.show(ui, session, false, cfg);
+            });
+        });
+    }
+
+    #[test]
+    fn search_matches_refresh_after_output_scrolls_and_after_reopen() {
+        let ctx = egui::Context::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let cfg = TerminalConfig::default();
+        let session = SshSessionHandle::spawn(
+            runtime.handle(),
+            ctx.clone(),
+            40,
+            10,
+            TransferConfig::default(),
+        );
+        let mut view = TerminalView::new(40, 10);
+        let mut parser: Processor = Processor::new();
+        {
+            let mut term = lock_term(session.term());
+            parser.advance(&mut *term, b"needle alpha\r\nbeta\r\n");
+        }
+        session.bump_term_generation();
+
+        view.search.query = "needle".to_string();
+        view.search.open_and_focus();
+        render_frame(&ctx, &mut view, &session, &cfg);
+        assert_eq!(view.search.matches.len(), 1);
+        let first_line = view.search.matches[0].line;
+
+        {
+            let mut term = lock_term(session.term());
+            for _ in 0..20 {
+                parser.advance(&mut *term, b"\r\n");
+            }
+        }
+        session.bump_term_generation();
+        render_frame(&ctx, &mut view, &session, &cfg);
+        assert_eq!(view.search.matches.len(), 1);
+        assert_ne!(view.search.matches[0].line, first_line);
+
+        view.search.close();
+        assert!(view.search.matches.is_empty());
+        view.search.open_and_focus();
+        render_frame(&ctx, &mut view, &session, &cfg);
+        assert_eq!(view.search.matches.len(), 1);
     }
 }

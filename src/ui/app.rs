@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Frame, Key, ViewportCommand};
@@ -11,20 +12,26 @@ use crate::config::{
     AppConfig, CONFIG_FILE_NAME, IP_HISTORY_CSV_PATH, load_ip_history_csv, resolve_target,
     save as save_config,
 };
-use crate::lua_runner::{clear_lua_log, lua_log_len, snapshot_lua_log};
-use crate::ssh_session::ConnectParams;
-use crate::ssh_transport::set_repaint_interval_ms;
-use crate::ui::cmd_panel::{CmdPanelAction, CmdPanelState, show_cmd_panel};
-use crate::ui::grid_view::{GRID_PAGE_SIZE, GridAction, ViewMode, paginate_grid, show_grid_view};
-use crate::ui::lua_log_panel::{LuaLogAction, show_lua_log_panel};
+use crate::connections::{
+    CONNECTIONS_FILE_NAME, SavedConnection, filter_saved_connections, save as save_connections,
+};
+use crate::lua::runner::{clear_lua_log, lua_log_len, snapshot_lua_log};
+use crate::ssh::session::{ConnectParams, SessionState};
+use crate::ssh::transport::set_repaint_interval_ms;
+use crate::ui::commands::{CmdPanelAction, CmdPanelState, show_cmd_panel};
 use crate::ui::session_actions::{DispatchResult, TabSession, dispatch_command, poll_all_tabs};
-use crate::ui::settings_view::{FirmwareLockWatcher, SettingsOutcome, show_settings_view};
-use crate::ui::status_bar::{StatusBarAction, show_status_bar};
 use crate::ui::terminal::BG_CANVAS;
-pub use crate::ui::top_bar::{BG_BAR, BG_HOVER};
-use crate::ui::top_bar::{ConfigDraft, TabVisual, TopBarAction, show_top_bar};
-use crate::ui::welcome::{WelcomeAction, show_welcome_view};
-use crate::ui::window_frame::{handle_window_resize, paint_window_border};
+use crate::ui::views::connections::{ConnectionDraft, ConnectionViewOutcome, show_connection_view};
+use crate::ui::views::grid::{GRID_PAGE_SIZE, GridAction, ViewMode, paginate_grid, show_grid_view};
+use crate::ui::views::lua_log::{LuaLogAction, show_lua_log_panel};
+use crate::ui::views::settings::{
+    ConfigDraft, FirmwareLockWatcher, SettingsOutcome, show_settings_view,
+};
+use crate::ui::views::welcome::{WelcomeAction, show_welcome_view};
+use crate::ui::window::frame::{handle_window_resize, paint_window_border};
+use crate::ui::window::status_bar::{StatusBarAction, show_status_bar};
+pub use crate::ui::window::top_bar::{BG_BAR, BG_HOVER};
+use crate::ui::window::top_bar::{TabVisual, TopBarAction, show_top_bar};
 
 const TOAST_DURATION: Duration = Duration::from_millis(1500);
 
@@ -32,14 +39,17 @@ pub struct TaktApp {
     runtime: tokio::runtime::Handle,
     config: AppConfig,
     commands: Vec<CommandItem>,
+    connections: Vec<SavedConnection>,
     cmd_panel: CmdPanelState,
     tabs: Vec<TabSession>,
     active_tab: usize,
     target_input: String,
     history: Vec<String>,
     history_open: bool,
+    history_selected: Option<usize>,
     config_open: bool,
     config_draft: ConfigDraft,
+    connection_draft: Option<ConnectionDraft>,
     firmware_lock: FirmwareLockWatcher,
     view_mode: ViewMode,
     grid_page: usize,
@@ -49,6 +59,7 @@ pub struct TaktApp {
     hover_preview: Option<String>,
     focus_terminal_next: bool,
     focus_target_input_next: bool,
+    scroll_active_tab_next: bool,
 }
 
 impl TaktApp {
@@ -57,6 +68,7 @@ impl TaktApp {
         ctx: egui::Context,
         config: AppConfig,
         commands: Vec<CommandItem>,
+        connections: Vec<SavedConnection>,
         startup_error: Option<String>,
     ) -> Self {
         let mut local_error = startup_error;
@@ -77,14 +89,17 @@ impl TaktApp {
             runtime,
             config,
             commands,
+            connections,
             cmd_panel: CmdPanelState::default(),
             tabs: vec![first_tab],
             active_tab: 0,
             target_input: String::new(),
             history,
             history_open: false,
+            history_selected: None,
             config_open: false,
             config_draft,
+            connection_draft: None,
             firmware_lock: FirmwareLockWatcher::default(),
             view_mode: ViewMode::Tabs,
             grid_page: 0,
@@ -93,7 +108,8 @@ impl TaktApp {
             local_error,
             hover_preview: None,
             focus_terminal_next: false,
-            focus_target_input_next: false,
+            focus_target_input_next: true,
+            scroll_active_tab_next: true,
         };
         app.firmware_lock
             .refresh(&app.runtime, &ctx, &app.config.transfer);
@@ -133,10 +149,70 @@ impl TaktApp {
             Ok(r) => r,
             Err(err) => {
                 self.local_error = Some(err);
+                self.focus_target_input_next = true;
+                self.focus_terminal_next = false;
                 return;
             }
         };
 
+        let history_host = if resolved.port == self.config.connection.default_port {
+            resolved.host.clone()
+        } else {
+            format!("{}:{}", resolved.host, resolved.port)
+        };
+        let history_entry = match &resolved.username {
+            Some(user) => format!("{user}@{history_host}"),
+            None => history_host,
+        };
+        self.push_history(history_entry);
+
+        let username = resolved
+            .username
+            .unwrap_or_else(|| self.config.connection.username.clone());
+        self.start_connect(
+            ctx,
+            resolved.host,
+            resolved.port,
+            username,
+            self.config.connection.password.clone(),
+            self.config.connection.identity_file.clone(),
+            None,
+        );
+    }
+
+    fn connect_saved(&mut self, ctx: &egui::Context, connection: &SavedConnection) {
+        let host = connection.host.trim().to_string();
+        if host.is_empty() {
+            self.local_error = Some("保存的连接地址为空".to_string());
+            return;
+        }
+        let effective = connection.effective_config(&self.config);
+        if effective.connection.default_port == 0 {
+            self.local_error = Some("端口范围为 1–65535".to_string());
+            return;
+        }
+        self.start_connect(
+            ctx,
+            host,
+            effective.connection.default_port,
+            effective.connection.username,
+            effective.connection.password,
+            effective.connection.identity_file,
+            Some(connection.clone()),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_connect(
+        &mut self,
+        ctx: &egui::Context,
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+        identity_file: String,
+        saved_connection: Option<SavedConnection>,
+    ) {
         if !self.tabs[self.active_tab].is_idle() {
             let (cols, rows) = self.tabs[self.active_tab].terminal.size();
             let tab = TabSession::new(
@@ -151,48 +227,116 @@ impl TaktApp {
             self.sync_grid_page_to_active();
         }
 
-        let history_entry = if resolved.port == self.config.connection.default_port {
-            resolved.host.clone()
-        } else {
-            format!("{}:{}", resolved.host, resolved.port)
-        };
-        self.push_history(history_entry);
-
         self.local_error = None;
+        let auto_reconnect = self.config.connection.auto_reconnect;
+        let reconnect_interval_secs = self.config.connection.reconnect_interval_secs;
         let tab = &mut self.tabs[self.active_tab];
         let (cols, rows) = tab.terminal.size();
-        tab.host = Some(resolved.host.clone());
-
-        let username = resolved
-            .username
-            .unwrap_or_else(|| self.config.connection.username.clone());
+        tab.host = Some(host.clone());
+        tab.saved_connection = saved_connection;
 
         if let Err(err) = tab.session.connect(ConnectParams {
-            host: resolved.host,
-            port: resolved.port,
+            host,
+            port,
             username,
-            password: self.config.connection.password.clone(),
-            identity_file: self.config.connection.identity_file.clone(),
+            password,
+            identity_file,
             cols,
             rows,
-            auto_reconnect: self.config.connection.auto_reconnect,
-            reconnect_interval_secs: self.config.connection.reconnect_interval_secs,
+            auto_reconnect,
+            reconnect_interval_secs,
         }) {
             self.local_error = Some(err);
         } else {
             self.target_input.clear();
+            self.history_open = false;
+            self.history_selected = None;
+            self.focus_target_input_next = false;
             self.focus_terminal_next = true;
         }
     }
 
-    fn persist_commands(&mut self, ctx: &egui::Context, toast_msg: &str) {
-        match save_commands(Path::new(COMMANDS_FILE_NAME), &self.commands) {
+    fn commit_commands(
+        &mut self,
+        ctx: &egui::Context,
+        next: Vec<CommandItem>,
+        toast_msg: &str,
+    ) -> bool {
+        match save_commands(Path::new(COMMANDS_FILE_NAME), &next) {
             Ok(()) => {
+                self.commands = next;
                 self.local_error = None;
                 self.show_toast(ctx, toast_msg);
+                true
             }
-            Err(err) => self.local_error = Some(err),
+            Err(err) => {
+                self.local_error = Some(err);
+                false
+            }
         }
+    }
+
+    fn commit_connections(
+        &mut self,
+        ctx: &egui::Context,
+        next: Vec<SavedConnection>,
+        toast_msg: &str,
+    ) -> bool {
+        match save_connections(Path::new(CONNECTIONS_FILE_NAME), &next) {
+            Ok(()) => {
+                self.connections = next;
+                self.local_error = None;
+                self.show_toast(ctx, toast_msg);
+                true
+            }
+            Err(err) => {
+                self.local_error = Some(err);
+                false
+            }
+        }
+    }
+
+    fn open_connection_editor(&mut self, ctx: &egui::Context, draft: ConnectionDraft) {
+        self.config_open = false;
+        self.history_open = false;
+        self.history_selected = None;
+        self.connection_draft = Some(draft);
+        self.focus_terminal_next = false;
+        self.focus_target_input_next = false;
+        ctx.request_repaint();
+    }
+
+    fn finish_connection_editor(&mut self, preferred_name: Option<&str>) {
+        self.connection_draft = None;
+        if self.tabs[self.active_tab].is_idle() {
+            let saved_matches = filter_saved_connections(&self.connections, &self.target_input);
+            let selected = if saved_matches.is_empty() {
+                None
+            } else {
+                Some(
+                    preferred_name
+                        .and_then(|name| {
+                            saved_matches.iter().position(|(_, connection)| {
+                                connection.name.trim().eq_ignore_ascii_case(name)
+                            })
+                        })
+                        .unwrap_or(0),
+                )
+            };
+            self.history_open = selected.is_some();
+            self.history_selected = selected;
+        } else {
+            self.target_input.clear();
+            self.history_open = false;
+            self.history_selected = None;
+        }
+        self.focus_main_input();
+    }
+
+    fn focus_main_input(&mut self) {
+        let idle = self.tabs[self.active_tab].is_idle();
+        self.focus_terminal_next = !idle;
+        self.focus_target_input_next = idle;
     }
 
     fn add_new_tab(&mut self, ctx: &egui::Context) {
@@ -208,11 +352,16 @@ impl TaktApp {
         self.active_tab = self.tabs.len() - 1;
         self.sync_grid_page_to_active();
         self.local_error = None;
-        self.focus_terminal_next = true;
+        self.config_open = false;
+        self.history_open = false;
+        self.target_input.clear();
+        self.focus_terminal_next = false;
+        self.focus_target_input_next = true;
     }
 
     fn sync_grid_page_to_active(&mut self) {
         self.grid_page = self.active_tab / GRID_PAGE_SIZE;
+        self.scroll_active_tab_next = true;
     }
 
     fn toggle_view_mode(&mut self) {
@@ -223,6 +372,7 @@ impl TaktApp {
             }
             ViewMode::Grid => ViewMode::Tabs,
         };
+        self.history_open = false;
         self.focus_terminal_next = true;
     }
 
@@ -253,7 +403,8 @@ impl TaktApp {
         }
         self.sync_grid_page_to_active();
         self.local_error = None;
-        self.focus_terminal_next = true;
+        self.focus_terminal_next = !self.tabs[self.active_tab].is_idle();
+        self.focus_target_input_next = !self.focus_terminal_next;
     }
 
     fn close_other_tabs(&mut self, ctx: &egui::Context, keep_idx: usize) {
@@ -268,11 +419,86 @@ impl TaktApp {
     }
 
     fn duplicate_tab(&mut self, ctx: &egui::Context, idx: usize) {
-        let Some(host) = self.tabs.get(idx).and_then(|t| t.host.clone()) else {
+        let Some(tab) = self.tabs.get(idx).filter(|tab| tab.host.is_some()) else {
             return;
         };
+        let saved_connection = tab.saved_connection.clone();
+        let snapshot = tab.session.snapshot();
+        let target = match (snapshot.username.as_deref(), snapshot.target.as_deref()) {
+            (Some(user), Some(target)) => format!("{user}@{target}"),
+            (_, Some(target)) => target.to_owned(),
+            _ => tab.host.clone().expect("target tab has a host"),
+        };
         self.add_new_tab(ctx);
-        self.connect_target(ctx, &host);
+        if let Some(connection) = saved_connection {
+            self.connect_saved(ctx, &connection);
+        } else {
+            self.connect_target(ctx, &target);
+        }
+    }
+
+    fn draft_for_tab_connection(&self, idx: usize) -> Option<ConnectionDraft> {
+        let tab = self.tabs.get(idx)?;
+        let host = tab.host.as_ref()?.trim().to_string();
+        if host.is_empty() {
+            return None;
+        }
+        if let Some(saved) = &tab.saved_connection {
+            if !saved.name.trim().is_empty()
+                && let Some(saved_idx) = self
+                    .connections
+                    .iter()
+                    .position(|item| item.name.trim().eq_ignore_ascii_case(saved.name.trim()))
+            {
+                return Some(ConnectionDraft::from_saved(
+                    saved_idx,
+                    &self.connections[saved_idx],
+                    &self.config.connection,
+                ));
+            }
+            let mut draft = ConnectionDraft::from_saved(0, saved, &self.config.connection);
+            draft.edit_idx = None;
+            return Some(draft);
+        }
+
+        let snapshot = tab.session.snapshot();
+        let mut draft = ConnectionDraft::new(&self.config.connection);
+        draft.host = host;
+        let port = snapshot
+            .target
+            .as_deref()
+            .and_then(|target| target.rsplit_once(':'))
+            .and_then(|(_, port)| port.parse::<u16>().ok());
+        if let Some(port) = port {
+            draft.port_text = port.to_string();
+        }
+        if let Some(user) = snapshot.username.as_deref() {
+            let user = user.trim();
+            if !user.is_empty() {
+                draft.username = user.to_string();
+            }
+        }
+        Some(draft)
+    }
+
+    fn delete_saved_connection(&mut self, ctx: &egui::Context, idx: usize) {
+        let Some(removed) = self.connections.get(idx).cloned() else {
+            return;
+        };
+        let mut next = self.connections.clone();
+        next.remove(idx);
+        if self.commit_connections(ctx, next, "连接已删除") {
+            let query = self.target_input.trim();
+            if !query.is_empty()
+                && (query.eq_ignore_ascii_case(removed.name.trim())
+                    || query.eq_ignore_ascii_case(removed.host.trim()))
+            {
+                self.target_input.clear();
+            }
+            self.history_open = false;
+            self.history_selected = None;
+            self.focus_main_input();
+        }
     }
 
     fn move_tab(&mut self, idx: usize, delta: i32) {
@@ -291,6 +517,9 @@ impl TaktApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.connection_draft.is_some() {
+            return;
+        }
         let mut toggle_zen = false;
         let mut toggle_grid = false;
         let mut toggle_settings = false;
@@ -364,6 +593,7 @@ impl TaktApp {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.zen_mode));
             self.history_open = false;
             self.config_open = false;
+            self.scroll_active_tab_next = true;
             self.focus_terminal_next = true;
         }
         if toggle_grid {
@@ -377,9 +607,7 @@ impl TaktApp {
             }
             self.config_open = !self.config_open;
             self.history_open = false;
-            if self.config_open {
-                self.config_draft = ConfigDraft::from_config(&self.config);
-            } else {
+            if !self.config_open {
                 self.focus_terminal_next = true;
             }
         }
@@ -389,9 +617,14 @@ impl TaktApp {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             }
             self.cmd_panel.open = true;
+            self.config_open = false;
+            self.history_open = false;
+            self.focus_terminal_next = false;
             self.cmd_panel.focus_search_next = true;
         }
         if open_term_search {
+            self.config_open = false;
+            self.history_open = false;
             self.tabs[self.active_tab].terminal.open_search();
         }
         if focus_addr {
@@ -399,6 +632,8 @@ impl TaktApp {
                 self.zen_mode = false;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             }
+            self.config_open = false;
+            self.focus_terminal_next = false;
             self.focus_target_input_next = true;
         }
         if new_tab {
@@ -410,14 +645,16 @@ impl TaktApp {
             self.active_tab = n;
             self.sync_grid_page_to_active();
             self.local_error = None;
-            self.focus_terminal_next = true;
+            self.focus_terminal_next = !self.tabs[n].is_idle();
+            self.focus_target_input_next = !self.focus_terminal_next;
         }
         if cycle_dir != 0 && self.tabs.len() > 1 {
             let len = self.tabs.len() as i32;
             self.active_tab = ((self.active_tab as i32 + cycle_dir).rem_euclid(len)) as usize;
             self.sync_grid_page_to_active();
             self.local_error = None;
-            self.focus_terminal_next = true;
+            self.focus_terminal_next = !self.tabs[self.active_tab].is_idle();
+            self.focus_target_input_next = !self.focus_terminal_next;
         }
         if close_current {
             self.close_tab(ctx, self.active_tab);
@@ -460,8 +697,7 @@ fn consume_alt_g_shortcuts(events: &mut Vec<egui::Event>) -> bool {
 impl eframe::App for TaktApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let overlay_open = self.config_open || self.history_open;
-        handle_window_resize(&ctx, overlay_open);
+        handle_window_resize(&ctx, self.history_open);
         if let Some(err) = self.firmware_lock.poll() {
             self.local_error = Some(err);
         }
@@ -511,11 +747,19 @@ impl eframe::App for TaktApp {
                 .map(|(idx, tab)| {
                     let snap = tab.session.snapshot();
                     TabVisual {
-                        label: tab.label(&self.config.connection.ip_prefix),
-                        tooltip: snap.target,
+                        label: tab.label(
+                            &self.config.connection.ip_prefix,
+                            self.config.connection.default_port,
+                        ),
+                        tooltip: tab.tooltip(),
                         state: snap.state,
                         has_target: tab.host.is_some(),
                         active: idx == self.active_tab,
+                        lua_waiting: tab
+                            .lua_run
+                            .as_ref()
+                            .is_some_and(|run| run.pending_confirm_message().is_some()),
+                        lua_failed: tab.lua_last_failed,
                     }
                 })
                 .collect();
@@ -525,79 +769,138 @@ impl eframe::App for TaktApp {
                 None
             };
 
-            match show_top_bar(
+            let scroll_active_tab = self.scroll_active_tab_next;
+            self.scroll_active_tab_next = false;
+            let top_action = show_top_bar(
                 ui,
                 &self.config,
                 &mut self.target_input,
                 &mut self.focus_target_input_next,
                 &self.history,
+                &self.connections,
                 &tab_visuals,
                 self.view_mode == ViewMode::Grid,
                 grid_page_badge,
                 self.cmd_panel.open,
                 self.config_open,
                 &mut self.history_open,
-            ) {
-                TopBarAction::None => {}
-                TopBarAction::ConnectInput => {
-                    let input = self.target_input.clone();
-                    self.connect_target(&ctx, &input);
-                }
-                TopBarAction::ConnectHistory(entry) => self.connect_target(&ctx, &entry),
-                TopBarAction::SelectTab(idx) if idx < self.tabs.len() => {
-                    self.active_tab = idx;
-                    self.sync_grid_page_to_active();
-                    self.local_error = None;
-                    self.focus_terminal_next = true;
-                }
-                TopBarAction::SelectTab(_) => {}
-                TopBarAction::CloseTab(idx) => self.close_tab(&ctx, idx),
-                TopBarAction::CloseOtherTabs(idx) => self.close_other_tabs(&ctx, idx),
-                TopBarAction::DuplicateTab(idx) => self.duplicate_tab(&ctx, idx),
-                TopBarAction::ReconnectTab(idx) if idx < self.tabs.len() => {
-                    self.active_tab = idx;
-                    self.sync_grid_page_to_active();
-                    self.local_error = None;
-                    if let Err(err) = self.tabs[idx].session.reconnect_now() {
-                        self.local_error = Some(err);
-                    } else {
-                        self.focus_terminal_next = true;
+                &mut self.history_selected,
+                scroll_active_tab,
+            );
+            if self.connection_draft.is_none() {
+                match top_action {
+                    TopBarAction::None => {}
+                    TopBarAction::ConnectInput => {
+                        let input = self.target_input.clone();
+                        self.connect_target(&ctx, &input);
                     }
-                }
-                TopBarAction::ReconnectTab(_) => {}
-                TopBarAction::ClearTab(idx) if idx < self.tabs.len() => {
-                    let tab = &self.tabs[idx];
-                    tab.terminal.clear_buffer(&tab.session);
-                    self.show_toast(&ctx, "已清空缓冲");
-                }
-                TopBarAction::ClearTab(_) => {}
-                TopBarAction::MoveTab(idx, delta) => self.move_tab(idx, delta),
-                TopBarAction::NewTab => self.add_new_tab(&ctx),
-                TopBarAction::ToggleViewMode => self.toggle_view_mode(),
-                TopBarAction::StepGridPage(delta) => {
-                    let next = (self.grid_page as i32 + delta)
-                        .clamp(0, page_info.total_pages.saturating_sub(1) as i32)
-                        as usize;
-                    if next != self.grid_page {
-                        self.grid_page = next;
-                        let next_page = paginate_grid(self.tabs.len(), self.grid_page);
-                        if self.active_tab < next_page.start || self.active_tab >= next_page.end {
-                            self.active_tab =
-                                next_page.start.min(self.tabs.len().saturating_sub(1));
+                    TopBarAction::ConnectHistory(entry) => self.connect_target(&ctx, &entry),
+                    TopBarAction::ConnectSaved(idx) => {
+                        if let Some(connection) = self.connections.get(idx).cloned() {
+                            self.connect_saved(&ctx, &connection);
                         }
+                    }
+                    TopBarAction::NewSavedConnection => {
+                        let draft = ConnectionDraft::new(&self.config.connection);
+                        self.open_connection_editor(&ctx, draft);
+                    }
+                    TopBarAction::EditSavedConnection(idx) => {
+                        let draft = self.connections.get(idx).map(|connection| {
+                            ConnectionDraft::from_saved(idx, connection, &self.config.connection)
+                        });
+                        if let Some(draft) = draft {
+                            self.open_connection_editor(&ctx, draft);
+                        }
+                    }
+                    TopBarAction::DeleteSavedConnection(idx) => {
+                        self.delete_saved_connection(&ctx, idx);
+                    }
+                    TopBarAction::SaveAddressAsConnection => {
+                        let raw_input = self.target_input.clone();
+                        match resolve_target(
+                            &raw_input,
+                            &self.config.connection.ip_prefix,
+                            self.config.connection.default_port,
+                        ) {
+                            Ok(_) => {
+                                let draft = ConnectionDraft::from_target_input(
+                                    &raw_input,
+                                    &self.config.connection,
+                                );
+                                self.open_connection_editor(&ctx, draft);
+                            }
+                            Err(err) => {
+                                self.local_error = Some(err);
+                                self.focus_target_input_next = true;
+                                self.focus_terminal_next = false;
+                            }
+                        }
+                    }
+                    TopBarAction::SelectTab(idx) if idx < self.tabs.len() => {
+                        self.active_tab = idx;
+                        self.sync_grid_page_to_active();
+                        self.local_error = None;
+                        self.history_open = false;
+                        self.focus_terminal_next = !self.tabs[idx].is_idle();
+                        self.focus_target_input_next = !self.focus_terminal_next;
+                    }
+                    TopBarAction::SelectTab(_) => {}
+                    TopBarAction::CloseTab(idx) => self.close_tab(&ctx, idx),
+                    TopBarAction::CloseOtherTabs(idx) => self.close_other_tabs(&ctx, idx),
+                    TopBarAction::DuplicateTab(idx) => self.duplicate_tab(&ctx, idx),
+                    TopBarAction::SaveTabConnection(idx) => {
+                        if let Some(draft) = self.draft_for_tab_connection(idx) {
+                            self.open_connection_editor(&ctx, draft);
+                        }
+                    }
+                    TopBarAction::ReconnectTab(idx) if idx < self.tabs.len() => {
+                        self.active_tab = idx;
+                        self.sync_grid_page_to_active();
+                        self.local_error = None;
+                        if let Err(err) = self.tabs[idx].session.reconnect_now() {
+                            self.local_error = Some(err);
+                        } else {
+                            self.focus_terminal_next = true;
+                            self.scroll_active_tab_next = true;
+                        }
+                    }
+                    TopBarAction::ReconnectTab(_) => {}
+                    TopBarAction::ClearTab(idx) if idx < self.tabs.len() => {
+                        let tab = &self.tabs[idx];
+                        tab.terminal.clear_buffer(&tab.session);
+                        self.show_toast(&ctx, "已清空缓冲");
+                    }
+                    TopBarAction::ClearTab(_) => {}
+                    TopBarAction::MoveTab(idx, delta) => self.move_tab(idx, delta),
+                    TopBarAction::NewTab => self.add_new_tab(&ctx),
+                    TopBarAction::ToggleViewMode => self.toggle_view_mode(),
+                    TopBarAction::StepGridPage(delta) => {
+                        let next = (self.grid_page as i32 + delta)
+                            .clamp(0, page_info.total_pages.saturating_sub(1) as i32)
+                            as usize;
+                        if next != self.grid_page {
+                            self.grid_page = next;
+                            let next_page = paginate_grid(self.tabs.len(), self.grid_page);
+                            if self.active_tab < next_page.start || self.active_tab >= next_page.end
+                            {
+                                self.active_tab =
+                                    next_page.start.min(self.tabs.len().saturating_sub(1));
+                            }
+                            self.scroll_active_tab_next = true;
+                            self.focus_terminal_next = true;
+                        }
+                    }
+                    TopBarAction::ToggleCmdPanel => {
+                        self.config_open = false;
+                        self.cmd_panel.open = !self.cmd_panel.open;
                         self.focus_terminal_next = true;
                     }
-                }
-                TopBarAction::ToggleCmdPanel => {
-                    self.cmd_panel.open = !self.cmd_panel.open;
-                    self.focus_terminal_next = true;
-                }
-                TopBarAction::ToggleSettings => {
-                    self.config_open = !self.config_open;
-                    if self.config_open {
-                        self.config_draft = ConfigDraft::from_config(&self.config);
-                    } else {
-                        self.focus_terminal_next = true;
+                    TopBarAction::ToggleSettings => {
+                        self.config_open = !self.config_open;
+                        self.history_open = false;
+                        if !self.config_open {
+                            self.focus_terminal_next = true;
+                        }
                     }
                 }
             }
@@ -617,6 +920,7 @@ impl eframe::App for TaktApp {
         let lua_running = lua_state.is_some();
         let lua_has_logs = lua_log_len(&active.lua_log) > 0;
         let lua_failed = active.lua_last_failed;
+        let lua_stopped = active.lua_last_stopped;
         let lua_log_open = active.lua_log_open;
         let lua_script_name = active.lua_last_script.clone();
         let effective_err = self.local_error.as_deref().or(active.last_error.as_deref());
@@ -633,14 +937,26 @@ impl eframe::App for TaktApp {
             self.cmd_panel.broadcast,
             self.firmware_lock.info(),
             lua_running,
+            pending_confirm.is_some(),
             lua_has_logs,
             lua_failed,
+            lua_stopped,
             lua_log_open,
             self.hover_preview.as_deref(),
             effective_err,
             toast_str,
         ) {
             StatusBarAction::None => {}
+            StatusBarAction::DismissError => {
+                self.local_error = None;
+                self.tabs[self.active_tab].last_error = None;
+            }
+            StatusBarAction::CopyStatus(text) => {
+                match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
+                    Ok(()) => self.show_toast(&ctx, "已复制"),
+                    Err(err) => self.local_error = Some(format!("剪贴板写入失败: {err}")),
+                }
+            }
             StatusBarAction::Reconnect => {
                 self.local_error = None;
                 if let Err(err) = self.tabs[self.active_tab].session.reconnect_now() {
@@ -688,6 +1004,7 @@ impl eframe::App for TaktApp {
             StatusBarAction::ExitZen => {
                 self.zen_mode = false;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                self.scroll_active_tab_next = true;
                 self.focus_terminal_next = true;
             }
         }
@@ -696,12 +1013,31 @@ impl eframe::App for TaktApp {
             .lua_run
             .as_ref()
             .map(|r| r.script_path().clone());
-        let new_hover_preview = if !self.zen_mode && self.cmd_panel.open {
+        let new_hover_preview = if !self.zen_mode
+            && !self.config_open
+            && self.connection_draft.is_none()
+            && self.cmd_panel.open
+        {
+            let connected_targets: Vec<String> = self
+                .tabs
+                .iter()
+                .filter_map(|tab| {
+                    let snap = tab.session.snapshot();
+                    (snap.state == SessionState::Connected)
+                        .then_some(snap.target)
+                        .flatten()
+                })
+                .collect();
+            let current_target = (snapshot.state == SessionState::Connected)
+                .then_some(snapshot.target.as_deref())
+                .flatten();
             let cmd_out = show_cmd_panel(
                 ui,
                 &self.commands,
                 &mut self.cmd_panel,
                 running_lua_path.as_deref(),
+                current_target,
+                &connected_targets,
             );
             match cmd_out.action {
                 CmdPanelAction::None => {}
@@ -723,50 +1059,94 @@ impl eframe::App for TaktApp {
                             }
                             DispatchResult::Error(err) => self.local_error = Some(err),
                         }
-                        self.focus_terminal_next = true;
+                        self.focus_main_input();
                     }
                 }
                 CmdPanelAction::TogglePin(idx) => {
-                    if let Some(item) = self.commands.get_mut(idx) {
-                        item.pinned = !item.pinned;
-                        if let Some(draft) = self.cmd_panel.editor.as_mut()
+                    if idx < self.commands.len() {
+                        let mut next = self.commands.clone();
+                        next[idx].pinned = !next[idx].pinned;
+                        let pinned = next[idx].pinned;
+                        if self.commit_commands(&ctx, next, "已保存")
+                            && let Some(draft) = self.cmd_panel.editor.as_mut()
                             && draft.edit_idx == Some(idx)
                         {
-                            draft.pinned = item.pinned;
+                            draft.pinned = pinned;
                         }
-                        self.persist_commands(&ctx, "已保存");
                     }
                 }
                 CmdPanelAction::Upsert(edit_idx, item) => {
-                    match edit_idx {
-                        Some(idx) if idx < self.commands.len() => self.commands[idx] = item,
-                        _ => self.commands.push(item),
+                    let mut next = self.commands.clone();
+                    let valid = match edit_idx {
+                        Some(idx) if idx < next.len() => {
+                            next[idx] = item;
+                            true
+                        }
+                        Some(_) => false,
+                        None => {
+                            next.push(item);
+                            true
+                        }
+                    };
+                    if !valid {
+                        self.local_error = Some("命令已不存在，无法保存".to_string());
+                    } else if self.commit_commands(&ctx, next, "已保存") {
+                        self.cmd_panel.editor = None;
+                        self.focus_main_input();
                     }
-                    self.persist_commands(&ctx, "已保存");
                 }
                 CmdPanelAction::Delete(idx) => {
                     if idx < self.commands.len() {
-                        self.commands.remove(idx);
-                        self.persist_commands(&ctx, "已删除");
+                        let mut next = self.commands.clone();
+                        next.remove(idx);
+                        if self.commit_commands(&ctx, next, "已删除") {
+                            self.cmd_panel.editor = None;
+                            self.focus_main_input();
+                        }
                     }
                 }
                 CmdPanelAction::MoveStep { idx, group, delta } => {
-                    if move_command_step(&mut self.commands, idx, group.as_deref(), delta) {
-                        self.persist_commands(&ctx, "已调整顺序");
+                    let mut next = self.commands.clone();
+                    if move_command_step(&mut next, idx, group.as_deref(), delta) {
+                        self.commit_commands(&ctx, next, "已调整顺序");
                     }
                 }
                 CmdPanelAction::MoveEdge { idx, group, to_top } => {
-                    if move_command_edge(&mut self.commands, idx, group.as_deref(), to_top) {
-                        self.persist_commands(&ctx, "已调整顺序");
+                    let mut next = self.commands.clone();
+                    if move_command_edge(&mut next, idx, group.as_deref(), to_top) {
+                        self.commit_commands(&ctx, next, "已调整顺序");
                     }
                 }
                 CmdPanelAction::RenameGroup { old_name, new_name } => {
-                    let n = rename_group(&mut self.commands, &old_name, &new_name);
+                    let mut next = self.commands.clone();
+                    let n = rename_group(&mut next, &old_name, &new_name);
                     if n > 0 {
-                        self.persist_commands(&ctx, &format!("已重命名分组 ({n})"));
+                        let new_name = new_name.trim().to_string();
+                        if self.commit_commands(&ctx, next, &format!("已重命名分组 ({n})")) {
+                            if let Some(draft) = self.cmd_panel.editor.as_mut()
+                                && draft.group == old_name
+                            {
+                                draft.group = new_name;
+                            }
+                        } else if self.cmd_panel.selected_group.as_deref()
+                            == Some(new_name.as_str())
+                        {
+                            self.cmd_panel.selected_group = Some(old_name);
+                        }
                     }
                 }
-                CmdPanelAction::ReturnFocusToTerminal => self.focus_terminal_next = true,
+                CmdPanelAction::NoConnection => {
+                    let msg = if self.cmd_panel.broadcast {
+                        "当前无已连接会话"
+                    } else {
+                        "当前标签未连接"
+                    };
+                    self.show_toast(&ctx, msg);
+                }
+                CmdPanelAction::ReturnFocusToTerminal => self.focus_main_input(),
+            }
+            if cmd_out.return_focus_terminal {
+                self.focus_main_input();
             }
             cmd_out.hover_preview
         } else {
@@ -778,15 +1158,20 @@ impl eframe::App for TaktApp {
         }
 
         let show_lua_panel = !self.config_open
-            && (!self.zen_mode || pending_confirm.is_some())
-            && (self.tabs[self.active_tab].lua_log_open || pending_confirm.is_some());
+            && self.connection_draft.is_none()
+            && self.tabs[self.active_tab].lua_log_open;
         if show_lua_panel {
             let entries = snapshot_lua_log(&self.tabs[self.active_tab].lua_log);
             match show_lua_log_panel(
                 ui,
+                egui::Id::new((
+                    "lua_log",
+                    Arc::as_ptr(&self.tabs[self.active_tab].lua_log) as usize,
+                )),
                 lua_script_name.as_deref(),
                 lua_state.as_ref(),
                 lua_failed,
+                lua_stopped,
                 pending_confirm.as_deref(),
                 &entries,
             ) {
@@ -820,6 +1205,7 @@ impl eframe::App for TaktApp {
                 LuaLogAction::Clear => {
                     clear_lua_log(&self.tabs[self.active_tab].lua_log);
                     self.tabs[self.active_tab].lua_last_failed = false;
+                    self.tabs[self.active_tab].lua_last_stopped = false;
                 }
                 LuaLogAction::Close => {
                     self.tabs[self.active_tab].lua_log_open = false;
@@ -831,13 +1217,23 @@ impl eframe::App for TaktApp {
         let mut welcome_action = WelcomeAction::None;
         let mut grid_action = GridAction::None;
         let mut settings_outcome = SettingsOutcome::None;
+        let mut connection_outcome = ConnectionViewOutcome::None;
         let grid_page_now = paginate_grid(self.tabs.len(), self.grid_page);
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG_CANVAS))
             .show(ui, |ui| {
+                if let Some(draft) = self.connection_draft.as_mut() {
+                    connection_outcome =
+                        show_connection_view(ui, draft, &self.config.connection, &self.connections);
+                    return;
+                }
                 if self.config_open {
-                    settings_outcome =
-                        show_settings_view(ui, &mut self.config_draft, self.firmware_lock.info());
+                    settings_outcome = show_settings_view(
+                        ui,
+                        &mut self.config_draft,
+                        &self.config,
+                        self.firmware_lock.info(),
+                    );
                     return;
                 }
                 if self.view_mode == ViewMode::Grid {
@@ -849,6 +1245,7 @@ impl eframe::App for TaktApp {
                         self.active_tab,
                         grid_page_now,
                         &self.config.connection.ip_prefix,
+                        self.config.connection.default_port,
                         &self.config.terminal,
                         &self.config.grid,
                         self.cmd_panel.broadcast,
@@ -866,7 +1263,8 @@ impl eframe::App for TaktApp {
                     return;
                 }
                 if self.tabs[self.active_tab].is_idle() {
-                    welcome_action = show_welcome_view(ui, &self.config, &self.history);
+                    welcome_action =
+                        show_welcome_view(ui, &self.config, &self.history, &self.connections);
                     return;
                 }
                 let focus_now = self.focus_terminal_next;
@@ -884,6 +1282,45 @@ impl eframe::App for TaktApp {
                     self.local_error = Some(err);
                 }
             });
+        match connection_outcome {
+            ConnectionViewOutcome::None => {}
+            ConnectionViewOutcome::Save(edit_idx, connection) => {
+                let saved_name = connection.name.clone();
+                let mut next = self.connections.clone();
+                let valid = match edit_idx {
+                    Some(idx) if idx < next.len() => {
+                        next[idx] = connection;
+                        true
+                    }
+                    Some(_) => false,
+                    None => {
+                        next.push(connection);
+                        true
+                    }
+                };
+                if !valid {
+                    self.local_error = Some("连接已不存在，无法保存".to_string());
+                } else if self.commit_connections(&ctx, next, "连接已保存") {
+                    if self.tabs[self.active_tab].is_idle() {
+                        self.target_input = saved_name.clone();
+                    }
+                    self.finish_connection_editor(Some(&saved_name));
+                }
+            }
+            ConnectionViewOutcome::Delete(idx) => {
+                if idx < self.connections.len() {
+                    let mut next = self.connections.clone();
+                    next.remove(idx);
+                    if self.commit_connections(&ctx, next, "连接已删除") {
+                        self.target_input.clear();
+                        self.finish_connection_editor(None);
+                    }
+                }
+            }
+            ConnectionViewOutcome::Cancel => {
+                self.finish_connection_editor(None);
+            }
+        }
         match settings_outcome {
             SettingsOutcome::None => {}
             SettingsOutcome::Close => {
@@ -892,8 +1329,16 @@ impl eframe::App for TaktApp {
             }
             SettingsOutcome::Save(new_cfg) => {
                 let new_cfg = *new_cfg;
+                if let Err(err) = save_config(Path::new(CONFIG_FILE_NAME), &new_cfg) {
+                    self.local_error = Some(err);
+                    paint_window_border(&ctx);
+                    return;
+                }
                 let transfer_changed = new_cfg.transfer != self.config.transfer;
                 self.config = new_cfg;
+                let section = self.config_draft.section;
+                self.config_draft = ConfigDraft::from_config(&self.config);
+                self.config_draft.section = section;
                 self.config_open = false;
                 let mut session_err: Option<String> = None;
                 if transfer_changed {
@@ -909,20 +1354,13 @@ impl eframe::App for TaktApp {
                     self.firmware_lock
                         .refresh(&self.runtime, &ctx, &self.config.transfer);
                 }
-                match (
-                    save_config(Path::new(CONFIG_FILE_NAME), &self.config),
-                    session_err,
-                ) {
-                    (Ok(()), None) => {
+                match session_err {
+                    None => {
                         self.local_error = None;
                         self.show_toast(&ctx, "配置已保存");
                     }
-                    (Ok(()), Some(err)) => {
+                    Some(err) => {
                         self.local_error = Some(format!("配置已保存，但会话同步失败: {err}"));
-                    }
-                    (Err(save_err), None) => self.local_error = Some(save_err),
-                    (Err(save_err), Some(sess_err)) => {
-                        self.local_error = Some(format!("{save_err}；会话同步失败: {sess_err}"));
                     }
                 }
                 self.focus_terminal_next = true;
@@ -932,12 +1370,14 @@ impl eframe::App for TaktApp {
             GridAction::None => {}
             GridAction::FocusTab(idx) if idx < self.tabs.len() => {
                 self.active_tab = idx;
+                self.sync_grid_page_to_active();
                 self.local_error = None;
                 self.focus_terminal_next = true;
             }
             GridAction::FocusTab(_) => {}
             GridAction::DrillDownTab(idx) if idx < self.tabs.len() => {
                 self.active_tab = idx;
+                self.sync_grid_page_to_active();
                 self.view_mode = ViewMode::Tabs;
                 self.local_error = None;
                 self.focus_terminal_next = true;
@@ -949,8 +1389,27 @@ impl eframe::App for TaktApp {
         match welcome_action {
             WelcomeAction::None => {}
             WelcomeAction::Connect(target) => self.connect_target(&ctx, &target),
+            WelcomeAction::ConnectSaved(idx) => {
+                if let Some(connection) = self.connections.get(idx).cloned() {
+                    self.connect_saved(&ctx, &connection);
+                }
+            }
+            WelcomeAction::NewConnection => {
+                let draft = ConnectionDraft::new(&self.config.connection);
+                self.open_connection_editor(&ctx, draft);
+            }
+            WelcomeAction::EditConnection(idx) => {
+                let draft = self.connections.get(idx).map(|connection| {
+                    ConnectionDraft::from_saved(idx, connection, &self.config.connection)
+                });
+                if let Some(draft) = draft {
+                    self.open_connection_editor(&ctx, draft);
+                }
+            }
+            WelcomeAction::DeleteConnection(idx) => {
+                self.delete_saved_connection(&ctx, idx);
+            }
             WelcomeAction::OpenSettings => {
-                self.config_draft = ConfigDraft::from_config(&self.config);
                 self.config_open = true;
                 self.history_open = false;
             }
