@@ -1,10 +1,11 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui;
 
 use crate::commands::{Action, CommandItem};
 use crate::config::{AppConfig, TransferConfig, format_tab_label};
-use crate::lua_runner::LuaRunHandle;
+use crate::lua_runner::{LuaLogBuffer, LuaRunHandle, new_lua_log_buffer};
 use crate::ssh_session::{SessionState, SshSessionHandle};
 use crate::ui::terminal::TerminalView;
 
@@ -18,6 +19,10 @@ pub struct TabSession {
     pub last_notice_seq: u64,
     pub last_connected_epoch: u64,
     pub lua_run: Option<LuaRunHandle>,
+    pub lua_log: LuaLogBuffer,
+    pub lua_last_script: Option<String>,
+    pub lua_last_failed: bool,
+    pub lua_log_open: bool,
     pub last_error: Option<String>,
 }
 
@@ -38,6 +43,10 @@ impl TabSession {
             last_notice_seq: 0,
             last_connected_epoch: 0,
             lua_run: None,
+            lua_log: new_lua_log_buffer(),
+            lua_last_script: None,
+            lua_last_failed: false,
+            lua_log_open: false,
             last_error: None,
         }
     }
@@ -75,12 +84,21 @@ impl TabSession {
                 eprintln!("cancel_transfer while replacing Lua failed: {err}");
             }
         }
+        let script_name = script_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("script.lua")
+            .to_string();
+        self.lua_last_script = Some(script_name);
+        self.lua_last_failed = false;
+        self.lua_log_open = true;
         let handle = LuaRunHandle::spawn(
             runtime,
             ctx.clone(),
             script_path,
             self.session.bridge(),
             config.clone(),
+            Arc::clone(&self.lua_log),
         );
         self.lua_run = Some(handle);
     }
@@ -142,16 +160,14 @@ pub fn poll_all_tabs(
                 tab.lua_run = None;
                 match finished {
                     Ok(msg) => {
-                        tab.last_error = None;
+                        tab.lua_last_failed = false;
                         if idx == active_tab {
                             result.toast = Some(msg);
                         }
                     }
-                    Err(err) => {
-                        tab.last_error = Some(err.clone());
-                        if idx == active_tab {
-                            result.error = Some(err);
-                        }
+                    Err(_err) => {
+                        tab.lua_last_failed = true;
+                        tab.lua_log_open = true;
                     }
                 }
             }

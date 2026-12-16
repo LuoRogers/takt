@@ -14,6 +14,8 @@ use crate::ui::term_codec::{
 };
 use crate::ui::term_render::{capture_snapshot, paint_snapshot};
 use crate::ui::term_search::{TermSearchState, show_scroll_bottom_pill, show_search_overlay};
+use crate::ui::top_bar::{COLOR_ERROR, TEXT_MUTED, TEXT_PRIMARY};
+use crate::ui::widgets::menu_item;
 
 const PADDING_X: f32 = 12.0;
 const PADDING_Y: f32 = 10.0;
@@ -56,6 +58,7 @@ impl TerminalRenderOpts {
 #[derive(Default)]
 pub struct TerminalOutcome {
     pub copied: bool,
+    pub cleared: bool,
     pub activated: bool,
     pub error: Option<String>,
 }
@@ -478,16 +481,64 @@ impl TerminalView {
             term.selection = None;
         }
 
-        if right_click_paste && response.clicked_by(egui::PointerButton::Secondary) {
-            match self.get_clipboard_text() {
-                Ok(text) if !text.is_empty() => {
-                    if let Err(err) = send_paste(session, &text) {
+        if right_click_paste {
+            if response.clicked_by(egui::PointerButton::Secondary) {
+                self.paste_from_clipboard(session, outcome);
+            }
+        } else {
+            let has_selection = {
+                let term = lock_term(session.term());
+                term.selection_to_string().is_some_and(|s| !s.is_empty())
+            };
+            response.context_menu(|ui| {
+                let copy_color = if has_selection {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                };
+                if ui
+                    .add_enabled_ui(has_selection, |ui| menu_item(ui, "复制", copy_color, 148.0))
+                    .inner
+                    .clicked()
+                {
+                    self.copy_selection(session, outcome);
+                    let mut term = lock_term(session.term());
+                    term.selection = None;
+                    ui.close();
+                }
+                if menu_item(ui, "粘贴", TEXT_PRIMARY, 148.0).clicked() {
+                    self.paste_from_clipboard(session, outcome);
+                    ui.close();
+                }
+                if menu_item(ui, "查找 (Ctrl+Shift+F)", TEXT_PRIMARY, 148.0).clicked() {
+                    self.open_search();
+                    ui.close();
+                }
+                ui.separator();
+                if menu_item(ui, "清空缓冲", TEXT_PRIMARY, 148.0).clicked() {
+                    self.clear_buffer(session);
+                    outcome.cleared = true;
+                    ui.close();
+                }
+                if menu_item(ui, "发送中断 (Ctrl+C)", COLOR_ERROR, 148.0).clicked() {
+                    if let Err(err) = session.send_bytes(vec![0x03]) {
                         outcome.error = Some(err);
                     }
+                    ui.close();
                 }
-                Ok(_) => {}
-                Err(err) => outcome.error = Some(err),
+            });
+        }
+    }
+
+    fn paste_from_clipboard(&mut self, session: &SshSessionHandle, outcome: &mut TerminalOutcome) {
+        match self.get_clipboard_text() {
+            Ok(text) if !text.is_empty() => {
+                if let Err(err) = send_paste(session, &text) {
+                    outcome.error = Some(err);
+                }
             }
+            Ok(_) => {}
+            Err(err) => outcome.error = Some(err),
         }
     }
 

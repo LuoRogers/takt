@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::Local;
 use eframe::egui;
 use mlua::{HookTriggers, Lua, VmState};
 use tokio::sync::{oneshot, watch};
@@ -13,6 +14,56 @@ use crate::lua_api::{HostContext, register_host_apis};
 use crate::ssh_session::SessionBridge;
 
 const HOOK_INSTRUCTION_STEP: u32 = 200;
+const MAX_LUA_LOG_ENTRIES: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LuaLogLevel {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaLogEntry {
+    pub time: String,
+    pub level: LuaLogLevel,
+    pub text: String,
+}
+
+pub type LuaLogBuffer = Arc<Mutex<Vec<LuaLogEntry>>>;
+
+pub fn new_lua_log_buffer() -> LuaLogBuffer {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+pub fn push_lua_log(buf: &LuaLogBuffer, level: LuaLogLevel, text: impl Into<String>) {
+    let entry = LuaLogEntry {
+        time: Local::now().format("%H:%M:%S").to_string(),
+        level,
+        text: text.into(),
+    };
+    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push(entry);
+    if guard.len() > MAX_LUA_LOG_ENTRIES {
+        let excess = guard.len() - MAX_LUA_LOG_ENTRIES;
+        guard.drain(..excess);
+    }
+}
+
+pub fn clear_lua_log(buf: &LuaLogBuffer) {
+    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
+pub fn snapshot_lua_log(buf: &LuaLogBuffer) -> Vec<LuaLogEntry> {
+    let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clone()
+}
+
+pub fn lua_log_len(buf: &LuaLogBuffer) -> usize {
+    let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+    guard.len()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaUiState {
@@ -56,6 +107,7 @@ impl LuaRunHandle {
         script_path: PathBuf,
         bridge: SessionBridge,
         config: AppConfig,
+        log_buf: LuaLogBuffer,
     ) -> Self {
         let cancel = CancelSignal::new();
         let script_name = script_path
@@ -64,10 +116,16 @@ impl LuaRunHandle {
             .unwrap_or("script.lua")
             .to_string();
 
+        push_lua_log(
+            &log_buf,
+            LuaLogLevel::Info,
+            format!("开始执行 {script_name}"),
+        );
+
         let initial_state = LuaUiState {
             script_name: script_name.clone(),
             script_path: script_path.clone(),
-            status: "Running".to_string(),
+            status: "运行中".to_string(),
         };
         let (state_tx, state_rx) = watch::channel(Some(initial_state));
         let (finish_tx, finish_rx) = watch::channel(None);
@@ -83,11 +141,16 @@ impl LuaRunHandle {
             state_tx: state_tx.clone(),
             confirm_slot: Arc::clone(&confirm_slot),
             history_dirty: Arc::clone(&history_dirty),
+            log_buf: Arc::clone(&log_buf),
             egui_ctx: ctx.clone(),
         };
 
         runtime.spawn(async move {
             let outcome = run_lua_script(host_ctx).await;
+            match &outcome {
+                Ok(msg) => push_lua_log(&log_buf, LuaLogLevel::Success, msg.clone()),
+                Err(err) => push_lua_log(&log_buf, LuaLogLevel::Error, err.clone()),
+            }
             if finish_tx.send(Some(outcome)).is_ok() {
                 ctx.request_repaint();
             }
@@ -164,16 +227,16 @@ async fn run_lua_script(host_ctx: HostContext) -> Result<String, String> {
 
     tokio::select! {
         res = exec_fut => match res {
-            Ok(()) => Ok(format!("Done: {script_name}")),
+            Ok(()) => Ok(format!("执行完成: {script_name}")),
             Err(err) => {
                 if cancel.is_cancelled() {
-                    Err(format!("Stopped: {script_name}"))
+                    Err(format!("已停止: {script_name}"))
                 } else {
-                    Err(format!("Lua error ({script_name}): {err}"))
+                    Err(format!("脚本错误 ({script_name}): {err}"))
                 }
             }
         },
-        () = cancel.cancelled() => Err(format!("Stopped: {script_name}")),
+        () = cancel.cancelled() => Err(format!("已停止: {script_name}")),
     }
 }
 

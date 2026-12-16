@@ -76,6 +76,7 @@ pub enum GridAction {
 pub struct GridOutput {
     pub action: GridAction,
     pub copied: bool,
+    pub cleared: bool,
     pub error: Option<String>,
 }
 
@@ -246,6 +247,9 @@ pub fn show_grid_view(
             }
             if outcome.copied {
                 output.copied = true;
+            }
+            if outcome.cleared {
+                output.cleared = true;
             }
             if let Some(err) = outcome.error
                 && output.error.is_none()

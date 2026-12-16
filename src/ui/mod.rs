@@ -3,6 +3,7 @@ pub mod cmd_editor;
 pub mod cmd_panel;
 pub mod grid_view;
 pub mod icons;
+pub mod lua_log_panel;
 pub mod session_actions;
 pub mod settings_view;
 pub mod status_bar;

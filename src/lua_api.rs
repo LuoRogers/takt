@@ -13,7 +13,9 @@ use tokio::sync::{oneshot, watch};
 
 use crate::config::{AppConfig, IP_HISTORY_CSV_PATH};
 use crate::echo_buffer::CancelSignal;
-use crate::lua_runner::{ConfirmSlot, LuaUiState, PendingConfirm};
+use crate::lua_runner::{
+    ConfirmSlot, LuaLogBuffer, LuaLogLevel, LuaUiState, PendingConfirm, push_lua_log,
+};
 use crate::ssh_session::{SessionBridge, SessionState};
 
 static FS_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -43,10 +45,12 @@ pub(crate) struct HostContext {
     pub state_tx: watch::Sender<Option<LuaUiState>>,
     pub confirm_slot: ConfirmSlot,
     pub history_dirty: Arc<AtomicBool>,
+    pub log_buf: LuaLogBuffer,
     pub egui_ctx: egui::Context,
 }
 
 pub(crate) fn register_host_apis(lua: &Lua, ctx: HostContext) -> mlua::Result<()> {
+    register_print_api(lua, &ctx)?;
     register_term_api(lua, &ctx)?;
     register_fs_api(lua, &ctx)?;
     register_re_api(lua)?;
@@ -654,10 +658,12 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     let state_tx = ctx.state_tx.clone();
     let script_name = ctx.script_name.clone();
     let script_path = ctx.script_path.clone();
+    let log_buf = Arc::clone(&ctx.log_buf);
     let egui_ctx = ctx.egui_ctx.clone();
     tbl.set(
         "status",
         lua.create_function(move |_, msg: String| {
+            push_lua_log(&log_buf, LuaLogLevel::Info, msg.clone());
             if state_tx
                 .send(Some(LuaUiState {
                     script_name: script_name.clone(),
@@ -674,14 +680,17 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
 
     let slot = Arc::clone(&ctx.confirm_slot);
     let cancel = ctx.cancel.clone();
+    let log_buf = Arc::clone(&ctx.log_buf);
     let egui_ctx = ctx.egui_ctx.clone();
     tbl.set(
         "confirm",
         lua.create_async_function(move |_, msg: String| {
             let slot = Arc::clone(&slot);
             let cancel = cancel.clone();
+            let log_buf = Arc::clone(&log_buf);
             let egui_ctx = egui_ctx.clone();
             async move {
+                push_lua_log(&log_buf, LuaLogLevel::Info, format!("等待确认: {msg}"));
                 let (tx, rx) = oneshot::channel();
                 {
                     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -693,10 +702,14 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
                     () = cancel.cancelled() => Err(mlua::Error::runtime("aborted")),
                     ans = rx => Ok(ans.unwrap_or(false)),
                 };
-                if res.is_err() {
-                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = None;
-                    egui_ctx.request_repaint();
+                match &res {
+                    Ok(true) => push_lua_log(&log_buf, LuaLogLevel::Info, "用户已确认"),
+                    Ok(false) => push_lua_log(&log_buf, LuaLogLevel::Info, "用户已取消"),
+                    Err(_) => {
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = None;
+                        egui_ctx.request_repaint();
+                    }
                 }
                 res
             }
@@ -704,6 +717,29 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     )?;
 
     lua.globals().set("ui", tbl)
+}
+
+fn register_print_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
+    let log_buf = Arc::clone(&ctx.log_buf);
+    let egui_ctx = ctx.egui_ctx.clone();
+    let print_fn = lua.create_function(move |_, args: MultiValue| {
+        let mut parts = Vec::with_capacity(args.len());
+        for val in args {
+            let s = match val {
+                Value::Nil => "nil".to_string(),
+                Value::Boolean(b) => b.to_string(),
+                Value::Integer(n) => n.to_string(),
+                Value::Number(n) => n.to_string(),
+                Value::String(s) => s.to_string_lossy(),
+                other => format!("{other:?}"),
+            };
+            parts.push(s);
+        }
+        push_lua_log(&log_buf, LuaLogLevel::Info, parts.join("\t"));
+        egui_ctx.request_repaint();
+        Ok(())
+    })?;
+    lua.globals().set("print", print_fn)
 }
 
 fn parse_exec_opts(val: Value) -> mlua::Result<(Duration, Option<Vec<u8>>)> {

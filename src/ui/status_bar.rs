@@ -4,7 +4,6 @@ use eframe::egui::{
 };
 
 use crate::config::FirmwareLockInfo;
-use crate::lua_runner::LuaUiState;
 use crate::ssh_session::{SessionSnapshot, SessionState};
 use crate::ui::icons::{icon_btn, paint_power, paint_record, paint_refresh, paint_stop_square};
 use crate::ui::top_bar::{
@@ -23,8 +22,7 @@ pub enum StatusBarAction {
     Reconnect,
     Disconnect,
     StopActive,
-    ConfirmYes,
-    ConfirmNo,
+    ToggleLuaLog,
     ToggleLogging,
     ResetZoom,
     ExitZen,
@@ -41,8 +39,10 @@ pub fn show_status_bar(
     zen_mode: bool,
     broadcast: bool,
     firmware_lock: Option<&FirmwareLockInfo>,
-    lua_state: Option<&LuaUiState>,
-    pending_confirm: Option<&str>,
+    lua_running: bool,
+    lua_has_logs: bool,
+    lua_failed: bool,
+    lua_log_open: bool,
     hover_preview: Option<&str>,
     local_error: Option<&str>,
     toast: Option<&str>,
@@ -62,14 +62,6 @@ pub fn show_status_bar(
         .frame(frame)
         .show_separator_line(false)
         .show(ui, |ui| {
-            if let Some(msg) = pending_confirm {
-                action = show_confirm_bar(ui, msg);
-                return;
-            }
-            if let Some(lua) = lua_state {
-                action = show_lua_bar(ui, lua, snapshot.transfer.as_ref());
-                return;
-            }
             if let Some(xfer) = &snapshot.transfer {
                 action = show_transfer_bar(ui, xfer);
                 return;
@@ -190,6 +182,43 @@ pub fn show_status_bar(
 
                         hairline_v(ui, 12.0);
 
+                        if lua_running || lua_has_logs {
+                            let (label, accent) = if lua_running {
+                                ("Lua 运行中", COLOR_CYAN)
+                            } else if lua_failed {
+                                ("Lua 错误", COLOR_ERROR)
+                            } else {
+                                ("Lua 日志", TEXT_MUTED)
+                            };
+                            let fill = if lua_log_open {
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    32,
+                                )
+                            } else {
+                                BG_HOVER
+                            };
+                            let lua_btn =
+                                Button::new(RichText::new(label).color(accent).size(11.0))
+                                    .fill(fill)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(4));
+                            if ui
+                                .add(lua_btn)
+                                .on_hover_text(if lua_log_open {
+                                    "收起 Lua 执行日志面板"
+                                } else {
+                                    "展开 Lua 执行日志面板"
+                                })
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                action = StatusBarAction::ToggleLuaLog;
+                            }
+                        }
+
                         if is_logging {
                             badge_pill(ui, "REC", COLOR_ERROR);
                         }
@@ -268,104 +297,6 @@ pub fn show_status_bar(
         Stroke::new(1.0, BORDER_SUBTLE),
     );
 
-    action
-}
-
-fn show_confirm_bar(ui: &mut egui::Ui, message: &str) -> StatusBarAction {
-    let mut action = StatusBarAction::None;
-    egui::Sides::new().shrink_left().spacing(12.0).show(
-        ui,
-        |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (bar_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(2.5, 13.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(bar_rect, CornerRadius::same(1), COLOR_CONNECTING);
-                ui.add(
-                    egui::Label::new(RichText::new(message).color(TEXT_PRIMARY).size(12.0))
-                        .truncate(),
-                );
-            });
-        },
-        |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let ok_btn = Button::new(
-                    RichText::new("确认")
-                        .color(COLOR_ONLINE)
-                        .size(11.5)
-                        .strong(),
-                )
-                .fill(Color32::from_rgba_unmultiplied(0x4E, 0xC9, 0x94, 28))
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(0x4E, 0xC9, 0x94, 90),
-                ))
-                .corner_radius(CornerRadius::same(4));
-                if ui
-                    .add(ok_btn)
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    action = StatusBarAction::ConfirmYes;
-                }
-                let cancel_btn = Button::new(RichText::new("取消").color(COLOR_ERROR).size(11.5))
-                    .fill(BG_HOVER)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(4));
-                if ui
-                    .add(cancel_btn)
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    action = StatusBarAction::ConfirmNo;
-                }
-            });
-        },
-    );
-    action
-}
-
-fn show_lua_bar(
-    ui: &mut egui::Ui,
-    lua: &LuaUiState,
-    xfer: Option<&TransferProgress>,
-) -> StatusBarAction {
-    if let Some(progress) = xfer {
-        paint_top_progress_line(ui, progress);
-    }
-    let mut action = StatusBarAction::None;
-    egui::Sides::new().shrink_left().spacing(12.0).show(
-        ui,
-        |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                badge_pill(ui, &format!("Lua · {}", lua.script_name), COLOR_CYAN);
-                let detail = if let Some(progress) = xfer {
-                    format_xfer_summary(progress)
-                } else {
-                    lua.status.clone()
-                };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(detail)
-                            .color(TEXT_MUTED)
-                            .monospace()
-                            .size(11.5),
-                    )
-                    .truncate(),
-                );
-            });
-        },
-        |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if stop_button(ui).clicked() {
-                    action = StatusBarAction::StopActive;
-                }
-            });
-        },
-    );
     action
 }
 

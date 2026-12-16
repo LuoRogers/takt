@@ -11,10 +11,12 @@ use crate::config::{
     AppConfig, CONFIG_FILE_NAME, IP_HISTORY_CSV_PATH, load_ip_history_csv, resolve_target,
     save as save_config,
 };
+use crate::lua_runner::{clear_lua_log, lua_log_len, snapshot_lua_log};
 use crate::ssh_session::ConnectParams;
 use crate::ssh_transport::set_repaint_interval_ms;
 use crate::ui::cmd_panel::{CmdPanelAction, CmdPanelState, show_cmd_panel};
 use crate::ui::grid_view::{GRID_PAGE_SIZE, GridAction, ViewMode, paginate_grid, show_grid_view};
+use crate::ui::lua_log_panel::{LuaLogAction, show_lua_log_panel};
 use crate::ui::session_actions::{DispatchResult, TabSession, dispatch_command, poll_all_tabs};
 use crate::ui::settings_view::{FirmwareLockWatcher, SettingsOutcome, show_settings_view};
 use crate::ui::status_bar::{StatusBarAction, show_status_bar};
@@ -612,6 +614,11 @@ impl eframe::App for TaktApp {
             .lua_run
             .as_ref()
             .and_then(|r| r.pending_confirm_message());
+        let lua_running = lua_state.is_some();
+        let lua_has_logs = lua_log_len(&active.lua_log) > 0;
+        let lua_failed = active.lua_last_failed;
+        let lua_log_open = active.lua_log_open;
+        let lua_script_name = active.lua_last_script.clone();
         let effective_err = self.local_error.as_deref().or(active.last_error.as_deref());
         let toast_str = self.toast.as_ref().map(|(m, _)| m.as_str());
 
@@ -625,8 +632,10 @@ impl eframe::App for TaktApp {
             self.zen_mode,
             self.cmd_panel.broadcast,
             self.firmware_lock.info(),
-            lua_state.as_ref(),
-            pending_confirm.as_deref(),
+            lua_running,
+            lua_has_logs,
+            lua_failed,
+            lua_log_open,
             self.hover_preview.as_deref(),
             effective_err,
             toast_str,
@@ -651,14 +660,11 @@ impl eframe::App for TaktApp {
                     self.local_error = Some(err);
                 }
             }
-            StatusBarAction::ConfirmYes => {
-                if let Some(lua) = &self.tabs[self.active_tab].lua_run {
-                    lua.answer_confirm(true);
-                }
-            }
-            StatusBarAction::ConfirmNo => {
-                if let Some(lua) = &self.tabs[self.active_tab].lua_run {
-                    lua.answer_confirm(false);
+            StatusBarAction::ToggleLuaLog => {
+                let tab = &mut self.tabs[self.active_tab];
+                tab.lua_log_open = !tab.lua_log_open;
+                if !tab.lua_log_open {
+                    self.focus_terminal_next = true;
                 }
             }
             StatusBarAction::ToggleLogging => {
@@ -771,6 +777,57 @@ impl eframe::App for TaktApp {
             ctx.request_repaint();
         }
 
+        let show_lua_panel = !self.config_open
+            && (!self.zen_mode || pending_confirm.is_some())
+            && (self.tabs[self.active_tab].lua_log_open || pending_confirm.is_some());
+        if show_lua_panel {
+            let entries = snapshot_lua_log(&self.tabs[self.active_tab].lua_log);
+            match show_lua_log_panel(
+                ui,
+                lua_script_name.as_deref(),
+                lua_state.as_ref(),
+                lua_failed,
+                pending_confirm.as_deref(),
+                &entries,
+            ) {
+                LuaLogAction::None => {}
+                LuaLogAction::Stop => {
+                    if let Err(err) = self.tabs[self.active_tab].stop_active() {
+                        self.local_error = Some(err);
+                    }
+                }
+                LuaLogAction::ConfirmYes => {
+                    if let Some(lua) = &self.tabs[self.active_tab].lua_run {
+                        lua.answer_confirm(true);
+                    }
+                }
+                LuaLogAction::ConfirmNo => {
+                    if let Some(lua) = &self.tabs[self.active_tab].lua_run {
+                        lua.answer_confirm(false);
+                    }
+                }
+                LuaLogAction::CopyAll => {
+                    let text: String = entries
+                        .iter()
+                        .map(|e| format!("[{}] {}", e.time, e.text))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
+                        Ok(()) => self.show_toast(&ctx, "已复制 Lua 日志"),
+                        Err(err) => self.local_error = Some(format!("剪贴板写入失败: {err}")),
+                    }
+                }
+                LuaLogAction::Clear => {
+                    clear_lua_log(&self.tabs[self.active_tab].lua_log);
+                    self.tabs[self.active_tab].lua_last_failed = false;
+                }
+                LuaLogAction::Close => {
+                    self.tabs[self.active_tab].lua_log_open = false;
+                    self.focus_terminal_next = true;
+                }
+            }
+        }
+
         let mut welcome_action = WelcomeAction::None;
         let mut grid_action = GridAction::None;
         let mut settings_outcome = SettingsOutcome::None;
@@ -799,6 +856,8 @@ impl eframe::App for TaktApp {
                     );
                     if out.copied {
                         self.show_toast(&ctx, "已复制");
+                    } else if out.cleared {
+                        self.show_toast(&ctx, "已清空缓冲");
                     }
                     if let Some(err) = out.error {
                         self.local_error = Some(err);
@@ -818,6 +877,8 @@ impl eframe::App for TaktApp {
                     .show(ui, &tab.session, focus_now, &self.config.terminal);
                 if outcome.copied {
                     self.show_toast(&ctx, "已复制");
+                } else if outcome.cleared {
+                    self.show_toast(&ctx, "已清空缓冲");
                 }
                 if let Some(err) = outcome.error {
                     self.local_error = Some(err);

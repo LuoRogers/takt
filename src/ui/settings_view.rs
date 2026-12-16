@@ -652,18 +652,13 @@ fn show_terminal_section(ui: &mut egui::Ui, draft: &mut ConfigDraft) {
 
     hairline_h(ui);
     section_title(ui, "鼠标与剪贴板交互");
-    toggle_switch(
-        ui,
-        &mut draft.copy_on_select,
-        "划选文字松手后自动复制",
-        COLOR_CYAN,
-    );
-    toggle_switch(
-        ui,
-        &mut draft.right_click_paste,
-        "右键单击直接粘贴剪贴板",
-        COLOR_CYAN,
-    );
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            Vec2::new(96.0, 26.0),
+            egui::Label::new(RichText::new("交互模式").color(TEXT_MUTED).size(12.0)),
+        );
+        mouse_mode_segmented(ui, &mut draft.copy_on_select, &mut draft.right_click_paste);
+    });
 }
 
 fn show_grid_section(ui: &mut egui::Ui, draft: &mut ConfigDraft) {
@@ -812,6 +807,54 @@ fn cursor_style_segmented(ui: &mut egui::Ui, style: &mut CursorStyle) {
                     );
                     if resp.clicked() {
                         *style = val;
+                    }
+                }
+            });
+        });
+}
+
+fn mouse_mode_segmented(
+    ui: &mut egui::Ui,
+    copy_on_select: &mut bool,
+    right_click_paste: &mut bool,
+) {
+    let quick_mode = *right_click_paste;
+    Frame::NONE
+        .fill(BG_CANVAS)
+        .stroke(Stroke::new(1.0, BORDER_INPUT))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (lbl, is_quick, width) in [
+                    ("划选复制 + 右键粘贴", true, 134.0),
+                    ("右键上下文菜单", false, 112.0),
+                ] {
+                    let active = quick_mode == is_quick;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    if active {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(3), BG_HOVER);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(3),
+                            Color32::from_rgba_unmultiplied(0x23, 0x28, 0x30, 120),
+                        );
+                    }
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        lbl,
+                        egui::FontId::proportional(11.5),
+                        if active { TEXT_PRIMARY } else { TEXT_MUTED },
+                    );
+                    if resp.clicked() {
+                        *copy_on_select = is_quick;
+                        *right_click_paste = is_quick;
                     }
                 }
             });

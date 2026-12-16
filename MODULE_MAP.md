@@ -18,7 +18,7 @@
 - **公开接口**：`CancelSignal` / `EchoMatch` / `AnsiStripState` / `EchoBuffer`（`push_bytes` / `mark` / `read_since_mark` / `wait_for` / `wait_for_any` / `set_log_file` / `is_logging`）/ `strip_ansi_into`
 
 ## `src/lua_runner.rs` & `src/lua_api.rs`
-- **职责**：无头 `mlua`（Lua 5.4 vendored + async + send）执行器（200 指令步进急停钩子），注册正交宿主 API：`term`（含基于 SSH 原生独立 `exec` 通道的零改写 `exec` / 多分支 `expect` / `read` / `ctrl_c`）/ `fs`（`write`、`append`、`append_unique` 通过进程内短锁串行；`append_unique(path, key, line)` 按简单 CSV 第 2 列精确去重）/ `re`（Rust 正则）/ `xfer`（含 `rz_files` 多文件与 RAII 取消保护）/ `session` / `config`（`all()` 包含明文密码）/ `clipboard`（双向读写）/ `time` / `ui` 与单测。
+- **职责**：无头 `mlua`（Lua 5.4 vendored + async + send）执行器（200 指令步进急停钩子）与有界结构化日志缓冲（`LuaLogBuffer` / `LuaLogEntry`，同时捕获 `ui.status`、`print` 与结束态）；注册正交宿主 API：`term`（含基于 SSH 原生独立 `exec` 通道且支持原生 `stdin` 管道的零改写 `exec` / 多分支 `expect` / `read` / `ctrl_c`）/ `fs`（`write`、`append`、`append_unique` 通过进程内短锁串行；`append_unique(path, key, line)` 按简单 CSV 第 2 列精确去重）/ `re`（Rust 正则）/ `xfer`（含 `rz_files` 多文件与 RAII 取消保护）/ `session` / `config`（`all()` 包含明文密码）/ `clipboard`（双向读写）/ `time` / `ui` 与单测。
 
 ## `src/zmodem_util.rs` & `src/zmodem_bridge.rs`
 - **职责**：ZModem 帧头探测与跨包前缀暂存长度（`trailing_zmodem_prefix_len`）、文件名清洗、`.tar.gz` 重名时间戳、流式 6 位短 SHA-256、委派调度 `dispatch_zmodem` 及基于 `zmodem2 0.7` 的流式大文件 `rz`/`sz` 引擎。`TransferOutcome { status, trailing, notice }` 统一承载状态、未消费输入字节和清理提示。接收端取消或中止时删除半成品，传输等待期透传连接切换命令 `DeferredCmd`，文件选择由 `std::thread::spawn` 避免阻塞 Tokio，取消序列为 10×CAN。
@@ -36,9 +36,10 @@
 - `app.rs`：`TaktApp` 主窗口骨架、多标签与平铺切换（`Ctrl+Shift+G`、`Alt+G`、`Ctrl+Shift+F` 搜索、`Ctrl+Shift+L` 地址栏、`Ctrl+K` 命令、`Ctrl+T` 新建、`Ctrl+W` 关闭、`Ctrl+Tab`/`Ctrl+1..9` 切换、`F11` Zen 全屏/监控墙）与配置热同步；`consume_alt_g_shortcuts(events)` 仅移除 Alt+G 及其紧邻文本事件。
 - `session_actions.rs`：`TabSession`（含单标签 `last_error` 与实时尺寸）、Login Hook 自动触发保护、单发/群发命令与 Lua 派发、`poll_all_tabs`、`stop_active`。
 - `top_bar.rs` & `settings_view.rs`：`38px` 无边框一体合并栏（矢量品牌徽标、聚焦高亮短码地址栏与一键连接箭头、带投影的历史连接浮层、水平滚动标签条、激活底边指示条、网格切换与超页翻页微控件、独立矢量 `×` 与窗口三键）；全主画布无边框分栏设置页（左侧 5 分类导航：连接配置/外观与终端/网格平铺/ZModem 传输/快捷键速查，支持 `Ctrl+,` 切换、`Ctrl+Enter` 保存、恢复默认与异步 `FirmwareLockWatcher`）。
-- `status_bar.rs`：`26px` 常态 / `22px` Zen Mode / 原地 `ui.confirm` / `Lua · <脚本名>` + 叠加冷青进度条与暗红急停按钮，通过 `Sides::shrink_left` 隔离左右区，右侧集成 `cols×rows`、缩放重置、`REC` 录制胶囊、重连与断开矢量按钮。
+- `lua_log_panel.rs`：独立可调高度 Lua 执行日志面板（停靠于状态栏正上方、三阶炭灰去边框、时间戳分级着色日志、原地 `ui.confirm` 确认条、停止/复制/清空/收起）。
+- `status_bar.rs`：`26px` 常态 / `22px` Zen Mode / ZModem 进度条与急停按钮，通过 `Sides::shrink_left` 隔离左右区，右侧集成 `cols×rows`、缩放重置、`Lua` 日志面板切换胶囊、`REC` 录制胶囊、重连与断开矢量按钮。
 - `cmd_panel.rs` & `cmd_editor.rs`：右侧可折叠抽屉（聚焦搜索框、固定尺寸防抖分组胶囊、矢量五角星、`RUN`/`LUA`/`↑N` 微胶囊、悬停独立 `↑`/`↓`/`···` 工具条与层级感知悬停）及带分段控制器、滑动开关、多行命令与多文件 `rz` 绑定的内联编辑器。
-- `terminal.rs`、`term_render.rs`、`term_search.rs` & `term_codec.rs`：合批终端渲染器（短锁快照、连续背景与 ASCII run 合批、Bold-as-Bright、删除线、3px 滚动条、搜索匹配高亮）、`Ctrl+Shift+F` 回滚缓冲区搜索浮层、历史回看右下角「回到底部」悬浮胶囊、终端画布 `CursorIcon::Text` 光标、双击选词 / 三击选行、`Ctrl+=/−/0` 缩放、Windows 中文 IME、全套 xterm 修饰键编码、全局快捷键过滤（`is_global_shortcut_key` 与 `app.rs` 逻辑修饰键规则一致）、右键粘贴与 `Ctrl+C` 纯发 `SIGINT`。
+- `terminal.rs`、`term_render.rs`、`term_search.rs` & `term_codec.rs`：合批终端渲染器（短锁快照、连续背景与 ASCII run 合批、Bold-as-Bright、删除线、3px 滚动条、搜索匹配高亮）、`Ctrl+Shift+F` 回滚缓冲区搜索浮层、历史回看右下角「回到底部」悬浮胶囊、终端画布 `CursorIcon::Text` 光标、双击选词 / 三击选行、`Ctrl+=/−/0` 缩放、Windows 中文 IME、全套 xterm 修饰键编码、全局快捷键过滤（`is_global_shortcut_key` 与 `app.rs` 逻辑修饰键规则一致）、与「左键划选复制 + 右键粘贴」互斥的终端右键菜单（复制/粘贴/查找/清空缓冲/发送中断）与 `Ctrl+C` 纯发 `SIGINT`。
 
 ## `scripts/`
 - `login_sudo.lua` / `collect_ip.lua` / `batch_flash.lua`：开箱即用的自动化示例脚本。
