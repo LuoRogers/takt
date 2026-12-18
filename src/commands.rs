@@ -176,7 +176,7 @@ pub fn filter_commands<'a>(
         })
         .collect();
 
-    matched.sort_by(|a, b| b.1.pinned.cmp(&a.1.pinned));
+    matched.sort_by_key(|a| std::cmp::Reverse(a.1.pinned));
     matched
 }
 
@@ -258,6 +258,7 @@ pub fn duplicate_command(commands: &[CommandItem], orig_idx: usize) -> Option<Co
     Some(copy)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rename_group(commands: &mut [CommandItem], old_group: &str, new_group: &str) -> usize {
     let new_name = new_group.trim();
     if new_name.is_empty() || new_name == old_group {

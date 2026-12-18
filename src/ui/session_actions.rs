@@ -1,21 +1,24 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eframe::egui;
+use gpui_kit::{Entity, Subscription};
 
 use crate::commands::{Action, CommandItem};
 use crate::config::{AppConfig, TransferConfig, format_tab_label};
 use crate::connections::SavedConnection;
 use crate::lua::runner::{LuaLogBuffer, LuaRunHandle, new_lua_log_buffer};
-use crate::ssh::session::{SessionState, SshSessionHandle};
+use crate::ssh::session::{RepaintSignal, SessionState, SshSessionHandle};
 use crate::ui::terminal::TerminalView;
 
 const INITIAL_COLS: u16 = 100;
 const INITIAL_ROWS: u16 = 30;
 
 pub struct TabSession {
-    pub session: SshSessionHandle,
-    pub terminal: TerminalView,
+    pub id: u64,
+    pub session: Arc<SshSessionHandle>,
+    pub repaint: RepaintSignal,
+    pub terminal: Option<Entity<TerminalView>>,
+    pub terminal_sub: Option<Subscription>,
     pub host: Option<String>,
     pub saved_connection: Option<SavedConnection>,
     pub last_notice_seq: u64,
@@ -32,17 +35,28 @@ pub struct TabSession {
 
 impl TabSession {
     pub fn new(
+        id: u64,
         runtime: &tokio::runtime::Handle,
-        ctx: egui::Context,
+        repaint: RepaintSignal,
         transfer_cfg: TransferConfig,
         cols: u16,
         rows: u16,
     ) -> Self {
         let cols = cols.max(2);
         let rows = rows.max(2);
+        let session = Arc::new(SshSessionHandle::spawn(
+            runtime,
+            repaint.clone(),
+            cols,
+            rows,
+            transfer_cfg,
+        ));
         Self {
-            session: SshSessionHandle::spawn(runtime, ctx, cols, rows, transfer_cfg),
-            terminal: TerminalView::new(cols, rows),
+            id,
+            session,
+            repaint,
+            terminal: None,
+            terminal_sub: None,
             host: None,
             saved_connection: None,
             last_notice_seq: 0,
@@ -59,11 +73,19 @@ impl TabSession {
     }
 
     pub fn new_default(
+        id: u64,
         runtime: &tokio::runtime::Handle,
-        ctx: egui::Context,
+        repaint: RepaintSignal,
         transfer_cfg: TransferConfig,
     ) -> Self {
-        Self::new(runtime, ctx, transfer_cfg, INITIAL_COLS, INITIAL_ROWS)
+        Self::new(
+            id,
+            runtime,
+            repaint,
+            transfer_cfg,
+            INITIAL_COLS,
+            INITIAL_ROWS,
+        )
     }
 
     pub fn is_idle(&self) -> bool {
@@ -125,7 +147,6 @@ impl TabSession {
     pub fn launch_lua(
         &mut self,
         runtime: &tokio::runtime::Handle,
-        ctx: &egui::Context,
         script_path: PathBuf,
         config: &AppConfig,
     ) {
@@ -148,7 +169,7 @@ impl TabSession {
         self.lua_confirm_seen = false;
         let handle = LuaRunHandle::spawn(
             runtime,
-            ctx.clone(),
+            self.repaint.clone(),
             script_path,
             self.session.bridge(),
             config.clone(),
@@ -170,7 +191,6 @@ impl TabSession {
 
 pub struct TabPollResult {
     pub toast: Option<String>,
-    pub error: Option<String>,
     pub history_dirty: bool,
 }
 
@@ -178,12 +198,10 @@ pub fn poll_all_tabs(
     tabs: &mut [TabSession],
     active_tab: usize,
     runtime: &tokio::runtime::Handle,
-    ctx: &egui::Context,
     config: &AppConfig,
 ) -> TabPollResult {
     let mut result = TabPollResult {
         toast: None,
-        error: None,
         history_dirty: false,
     };
     for (idx, tab) in tabs.iter_mut().enumerate() {
@@ -197,7 +215,7 @@ pub fn poll_all_tabs(
                 let effective = tab.effective_config(config);
                 let login_script = effective.connection.login_script.trim();
                 if !login_script.is_empty() {
-                    tab.launch_lua(runtime, ctx, PathBuf::from(login_script), &effective);
+                    tab.launch_lua(runtime, PathBuf::from(login_script), &effective);
                 }
             }
         }
@@ -257,7 +275,6 @@ pub fn dispatch_command(
     item: &CommandItem,
     broadcast: bool,
     runtime: &tokio::runtime::Handle,
-    ctx: &egui::Context,
     config: &AppConfig,
 ) -> DispatchResult {
     match &item.action {
@@ -323,7 +340,7 @@ pub fn dispatch_command(
                 for tab in tabs.iter_mut() {
                     if matches!(tab.session.snapshot().state, SessionState::Connected) {
                         let effective = tab.effective_config(config);
-                        tab.launch_lua(runtime, ctx, script.clone(), &effective);
+                        tab.launch_lua(runtime, script.clone(), &effective);
                         launched += 1;
                     }
                 }
@@ -334,7 +351,7 @@ pub fn dispatch_command(
                 }
             } else {
                 let effective = tabs[active_tab].effective_config(config);
-                tabs[active_tab].launch_lua(runtime, ctx, script.clone(), &effective);
+                tabs[active_tab].launch_lua(runtime, script.clone(), &effective);
                 DispatchResult::Ok
             }
         }
@@ -346,6 +363,7 @@ mod tests {
     use super::TabSession;
     use crate::config::{AppConfig, TransferConfig};
     use crate::connections::SavedConnection;
+    use crate::ssh::session::RepaintSignal;
 
     #[test]
     fn saved_connection_drives_tab_name_and_effective_session_config() {
@@ -354,8 +372,9 @@ mod tests {
             .build()
             .expect("runtime");
         let mut tab = TabSession::new_default(
+            1,
             runtime.handle(),
-            eframe::egui::Context::default(),
+            RepaintSignal::new(),
             TransferConfig::default(),
         );
         assert_eq!(tab.label("192.168.10.", 22), "新标签");

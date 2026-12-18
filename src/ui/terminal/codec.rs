@@ -1,11 +1,7 @@
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
-use eframe::egui::{Color32, Key, Modifiers};
+use gpui_kit::{Hsla, Keystroke, Modifiers, rgb};
 
-use crate::ui::theme::BG_CANVAS;
-
-pub const FG_DEFAULT: Color32 = Color32::from_rgb(0xD8, 0xDE, 0xE9);
-pub const SELECTION_BG: Color32 = Color32::from_rgb(0x26, 0x4F, 0x78);
-pub const CURSOR_BG: Color32 = Color32::from_rgb(0xD8, 0xDE, 0xE9);
+use crate::ui::theme::{bg_canvas, cursor_bg, fg_terminal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseBtn {
@@ -37,7 +33,7 @@ pub fn encode_mouse_event(
     if modifiers.alt {
         mod_bits |= 8;
     }
-    if modifiers.ctrl {
+    if modifiers.control {
         mod_bits |= 16;
     }
 
@@ -99,43 +95,48 @@ fn xterm_modifier_code(modifiers: Modifiers) -> Option<u8> {
     if modifiers.alt {
         mask |= 2;
     }
-    if modifiers.ctrl {
+    if modifiers.control {
         mask |= 4;
     }
     if mask == 0 { None } else { Some(mask + 1) }
 }
 
-pub fn encode_key(key: Key, modifiers: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
-    if modifiers.ctrl && !modifiers.alt {
+pub fn encode_keystroke(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
+    let key = keystroke.key.as_str();
+    let modifiers = keystroke.modifiers;
+
+    if modifiers.control && !modifiers.alt && !modifiers.platform {
         let ctrl_byte = match key {
-            Key::A => Some(0x01),
-            Key::B => Some(0x02),
-            Key::D => Some(0x04),
-            Key::E => Some(0x05),
-            Key::F => Some(0x06),
-            Key::G => Some(0x07),
-            Key::H => Some(0x08),
-            Key::I => Some(0x09),
-            Key::J => Some(0x0A),
-            Key::K => Some(0x0B),
-            Key::L => Some(0x0C),
-            Key::M => Some(0x0D),
-            Key::N => Some(0x0E),
-            Key::O => Some(0x0F),
-            Key::P => Some(0x10),
-            Key::Q => Some(0x11),
-            Key::R => Some(0x12),
-            Key::S => Some(0x13),
-            Key::T => Some(0x14),
-            Key::U => Some(0x15),
-            Key::V => Some(0x16),
-            Key::W => Some(0x17),
-            Key::X => Some(0x18),
-            Key::Y => Some(0x19),
-            Key::Z => Some(0x1A),
-            Key::OpenBracket => Some(0x1B),
-            Key::Backslash => Some(0x1C),
-            Key::CloseBracket => Some(0x1D),
+            "a" => Some(0x01),
+            "b" => Some(0x02),
+            "c" if !modifiers.shift => Some(0x03),
+            "d" => Some(0x04),
+            "e" => Some(0x05),
+            "f" => Some(0x06),
+            "g" => Some(0x07),
+            "h" => Some(0x08),
+            "i" => Some(0x09),
+            "j" => Some(0x0A),
+            "k" => Some(0x0B),
+            "l" => Some(0x0C),
+            "m" => Some(0x0D),
+            "n" => Some(0x0E),
+            "o" => Some(0x0F),
+            "p" => Some(0x10),
+            "q" => Some(0x11),
+            "r" => Some(0x12),
+            "s" => Some(0x13),
+            "t" => Some(0x14),
+            "u" => Some(0x15),
+            "v" => Some(0x16),
+            "w" => Some(0x17),
+            "x" => Some(0x18),
+            "y" => Some(0x19),
+            "z" => Some(0x1A),
+            "[" => Some(0x1B),
+            "\\" => Some(0x1C),
+            "]" => Some(0x1D),
+            "space" | "@" => Some(0x00),
             _ => None,
         };
         if let Some(byte) = ctrl_byte {
@@ -143,36 +144,44 @@ pub fn encode_key(key: Key, modifiers: Modifiers, app_cursor: bool) -> Option<Ve
         }
     }
 
-    if modifiers.alt && !modifiers.ctrl {
-        if key == Key::Backspace {
+    if modifiers.alt && !modifiers.control && !modifiers.platform {
+        if key == "backspace" {
             return Some(vec![0x1B, 0x7F]);
         }
-        if let Some(ch) = alt_ascii_key(key, modifiers.shift) {
-            return Some(vec![0x1B, ch]);
+        if key.len() == 1 {
+            let b = key.as_bytes()[0];
+            if b.is_ascii_graphic() {
+                let ch = if modifiers.shift && b.is_ascii_alphabetic() {
+                    b.to_ascii_uppercase()
+                } else {
+                    b
+                };
+                return Some(vec![0x1B, ch]);
+            }
         }
     }
 
-    if key == Key::Tab && modifiers.shift {
+    if key == "tab" && modifiers.shift {
         return Some(b"\x1b[Z".to_vec());
     }
 
     if let Some(mod_code) = xterm_modifier_code(modifiers) {
         if let Some(letter) = match key {
-            Key::ArrowUp => Some(b'A'),
-            Key::ArrowDown => Some(b'B'),
-            Key::ArrowRight => Some(b'C'),
-            Key::ArrowLeft => Some(b'D'),
-            Key::Home => Some(b'H'),
-            Key::End => Some(b'F'),
+            "up" => Some(b'A'),
+            "down" => Some(b'B'),
+            "right" => Some(b'C'),
+            "left" => Some(b'D'),
+            "home" => Some(b'H'),
+            "end" => Some(b'F'),
             _ => None,
         } {
             return Some(format!("\x1b[1;{mod_code}{}", letter as char).into_bytes());
         }
         if let Some(tilde_num) = match key {
-            Key::Insert => Some(2),
-            Key::Delete => Some(3),
-            Key::PageUp => Some(5),
-            Key::PageDown => Some(6),
+            "insert" => Some(2),
+            "delete" => Some(3),
+            "pageup" => Some(5),
+            "pagedown" => Some(6),
             _ => None,
         } {
             return Some(format!("\x1b[{tilde_num};{mod_code}~").into_bytes());
@@ -180,103 +189,69 @@ pub fn encode_key(key: Key, modifiers: Modifiers, app_cursor: bool) -> Option<Ve
     }
 
     let bytes: &[u8] = match key {
-        Key::Enter => b"\r",
-        Key::Backspace => b"\x7f",
-        Key::Tab => b"\t",
-        Key::Escape => b"\x1b",
-        Key::ArrowUp => {
+        "enter" => b"\r",
+        "backspace" => b"\x7f",
+        "tab" => b"\t",
+        "escape" => b"\x1b",
+        "up" => {
             if app_cursor {
                 b"\x1bOA"
             } else {
                 b"\x1b[A"
             }
         }
-        Key::ArrowDown => {
+        "down" => {
             if app_cursor {
                 b"\x1bOB"
             } else {
                 b"\x1b[B"
             }
         }
-        Key::ArrowRight => {
+        "right" => {
             if app_cursor {
                 b"\x1bOC"
             } else {
                 b"\x1b[C"
             }
         }
-        Key::ArrowLeft => {
+        "left" => {
             if app_cursor {
                 b"\x1bOD"
             } else {
                 b"\x1b[D"
             }
         }
-        Key::Home => b"\x1b[H",
-        Key::End => b"\x1b[F",
-        Key::Insert => b"\x1b[2~",
-        Key::Delete => b"\x1b[3~",
-        Key::PageUp => b"\x1b[5~",
-        Key::PageDown => b"\x1b[6~",
-        Key::F1 => b"\x1bOP",
-        Key::F2 => b"\x1bOQ",
-        Key::F3 => b"\x1bOR",
-        Key::F4 => b"\x1bOS",
-        Key::F5 => b"\x1b[15~",
-        Key::F6 => b"\x1b[17~",
-        Key::F7 => b"\x1b[18~",
-        Key::F8 => b"\x1b[19~",
-        Key::F9 => b"\x1b[20~",
-        Key::F10 => b"\x1b[21~",
-        Key::F11 => b"\x1b[23~",
-        Key::F12 => b"\x1b[24~",
+        "home" => b"\x1b[H",
+        "end" => b"\x1b[F",
+        "insert" => b"\x1b[2~",
+        "delete" => b"\x1b[3~",
+        "pageup" => b"\x1b[5~",
+        "pagedown" => b"\x1b[6~",
+        "f1" => b"\x1bOP",
+        "f2" => b"\x1bOQ",
+        "f3" => b"\x1bOR",
+        "f4" => b"\x1bOS",
+        "f5" => b"\x1b[15~",
+        "f6" => b"\x1b[17~",
+        "f7" => b"\x1b[18~",
+        "f8" => b"\x1b[19~",
+        "f9" => b"\x1b[20~",
+        "f10" => b"\x1b[21~",
+        "f11" => b"\x1b[23~",
+        "f12" => b"\x1b[24~",
         _ => return None,
     };
 
     Some(bytes.to_vec())
 }
 
-fn alt_ascii_key(key: Key, shift: bool) -> Option<u8> {
-    let base = match key {
-        Key::A => b'a',
-        Key::B => b'b',
-        Key::C => b'c',
-        Key::D => b'd',
-        Key::E => b'e',
-        Key::F => b'f',
-        Key::G => b'g',
-        Key::H => b'h',
-        Key::I => b'i',
-        Key::J => b'j',
-        Key::K => b'k',
-        Key::L => b'l',
-        Key::M => b'm',
-        Key::N => b'n',
-        Key::O => b'o',
-        Key::P => b'p',
-        Key::Q => b'q',
-        Key::R => b'r',
-        Key::S => b's',
-        Key::T => b't',
-        Key::U => b'u',
-        Key::V => b'v',
-        Key::W => b'w',
-        Key::X => b'x',
-        Key::Y => b'y',
-        Key::Z => b'z',
-        Key::Period => return Some(b'.'),
-        _ => return None,
-    };
-    Some(if shift {
-        base.to_ascii_uppercase()
-    } else {
-        base
-    })
+fn hsla_rgb(r: u8, g: u8, b: u8) -> Hsla {
+    rgb(((u32::from(r)) << 16) | ((u32::from(g)) << 8) | u32::from(b)).into()
 }
 
-pub fn resolve_color(color: AnsiColor, bold: bool) -> Color32 {
+pub fn resolve_color(color: AnsiColor, bold: bool) -> Hsla {
     match color {
-        AnsiColor::Spec(Rgb { r, g, b }) => Color32::from_rgb(r, g, b),
+        AnsiColor::Spec(Rgb { r, g, b }) => hsla_rgb(r, g, b),
         AnsiColor::Named(named) => named_color(if bold { brighten_named(named) } else { named }),
         AnsiColor::Indexed(idx) => {
             let effective = if bold && idx < 8 { idx + 8 } else { idx };
@@ -299,40 +274,37 @@ fn brighten_named(named: NamedColor) -> NamedColor {
     }
 }
 
-pub fn dim_color(c: Color32) -> Color32 {
-    Color32::from_rgb(
-        (u16::from(c.r()) * 2 / 3) as u8,
-        (u16::from(c.g()) * 2 / 3) as u8,
-        (u16::from(c.b()) * 2 / 3) as u8,
-    )
+pub fn dim_color(mut c: Hsla) -> Hsla {
+    c.l *= 0.67;
+    c
 }
 
-fn named_color(named: NamedColor) -> Color32 {
+fn named_color(named: NamedColor) -> Hsla {
     match named {
-        NamedColor::Foreground | NamedColor::BrightForeground => FG_DEFAULT,
-        NamedColor::DimForeground => dim_color(FG_DEFAULT),
-        NamedColor::Background => BG_CANVAS,
-        NamedColor::Black | NamedColor::DimBlack => Color32::from_rgb(0x1D, 0x20, 0x26),
-        NamedColor::Red | NamedColor::DimRed => Color32::from_rgb(0xE0, 0x6C, 0x75),
-        NamedColor::Green | NamedColor::DimGreen => Color32::from_rgb(0x4E, 0xC9, 0x94),
-        NamedColor::Yellow | NamedColor::DimYellow => Color32::from_rgb(0xE5, 0xB5, 0x67),
-        NamedColor::Blue | NamedColor::DimBlue => Color32::from_rgb(0x61, 0xAF, 0xEF),
-        NamedColor::Magenta | NamedColor::DimMagenta => Color32::from_rgb(0xC6, 0x78, 0xDD),
-        NamedColor::Cyan | NamedColor::DimCyan => Color32::from_rgb(0x56, 0xB6, 0xC2),
-        NamedColor::White | NamedColor::DimWhite => Color32::from_rgb(0xD8, 0xDE, 0xE9),
-        NamedColor::BrightBlack => Color32::from_rgb(0x5C, 0x63, 0x70),
-        NamedColor::BrightRed => Color32::from_rgb(0xF0, 0x7D, 0x86),
-        NamedColor::BrightGreen => Color32::from_rgb(0x66, 0xD9, 0xA8),
-        NamedColor::BrightYellow => Color32::from_rgb(0xF0, 0xC6, 0x74),
-        NamedColor::BrightBlue => Color32::from_rgb(0x79, 0xC0, 0xFF),
-        NamedColor::BrightMagenta => Color32::from_rgb(0xD5, 0x8C, 0xEC),
-        NamedColor::BrightCyan => Color32::from_rgb(0x6F, 0xCC, 0xD8),
-        NamedColor::BrightWhite => Color32::from_rgb(0xF0, 0xF4, 0xF8),
-        NamedColor::Cursor => CURSOR_BG,
+        NamedColor::Foreground | NamedColor::BrightForeground => fg_terminal(),
+        NamedColor::DimForeground => dim_color(fg_terminal()),
+        NamedColor::Background => bg_canvas(),
+        NamedColor::Black | NamedColor::DimBlack => hsla_rgb(0x1D, 0x20, 0x26),
+        NamedColor::Red | NamedColor::DimRed => hsla_rgb(0xE0, 0x6C, 0x75),
+        NamedColor::Green | NamedColor::DimGreen => hsla_rgb(0x4E, 0xC9, 0x94),
+        NamedColor::Yellow | NamedColor::DimYellow => hsla_rgb(0xE5, 0xB5, 0x67),
+        NamedColor::Blue | NamedColor::DimBlue => hsla_rgb(0x61, 0xAF, 0xEF),
+        NamedColor::Magenta | NamedColor::DimMagenta => hsla_rgb(0xC6, 0x78, 0xDD),
+        NamedColor::Cyan | NamedColor::DimCyan => hsla_rgb(0x56, 0xB6, 0xC2),
+        NamedColor::White | NamedColor::DimWhite => hsla_rgb(0xD8, 0xDE, 0xE9),
+        NamedColor::BrightBlack => hsla_rgb(0x5C, 0x63, 0x70),
+        NamedColor::BrightRed => hsla_rgb(0xF0, 0x7D, 0x86),
+        NamedColor::BrightGreen => hsla_rgb(0x66, 0xD9, 0xA8),
+        NamedColor::BrightYellow => hsla_rgb(0xF0, 0xC6, 0x74),
+        NamedColor::BrightBlue => hsla_rgb(0x79, 0xC0, 0xFF),
+        NamedColor::BrightMagenta => hsla_rgb(0xD5, 0x8C, 0xEC),
+        NamedColor::BrightCyan => hsla_rgb(0x6F, 0xCC, 0xD8),
+        NamedColor::BrightWhite => hsla_rgb(0xF0, 0xF4, 0xF8),
+        NamedColor::Cursor => cursor_bg(),
     }
 }
 
-fn indexed_color(idx: u8) -> Color32 {
+fn indexed_color(idx: u8) -> Hsla {
     match idx {
         0 => named_color(NamedColor::Black),
         1 => named_color(NamedColor::Red),
@@ -356,20 +328,28 @@ fn indexed_color(idx: u8) -> Color32 {
             let g = (v % 36) / 6;
             let b = v % 6;
             let map = |c: u8| if c == 0 { 0 } else { 55 + c * 40 };
-            Color32::from_rgb(map(r), map(g), map(b))
+            hsla_rgb(map(r), map(g), map(b))
         }
         232..=255 => {
             let gray = 8 + (idx - 232) * 10;
-            Color32::from_rgb(gray, gray, gray)
+            hsla_rgb(gray, gray, gray)
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{Key, Modifiers};
+    use gpui_kit::{Keystroke, Modifiers};
 
-    use super::{MouseBtn, MouseEvent, encode_key, encode_mouse_event, format_paste_bytes};
+    use super::{MouseBtn, MouseEvent, encode_keystroke, encode_mouse_event, format_paste_bytes};
+
+    fn ks(key: &str, modifiers: Modifiers) -> Keystroke {
+        Keystroke {
+            modifiers,
+            key: key.to_string(),
+            key_char: None,
+        }
+    }
 
     #[test]
     fn normalizes_crlf_and_lf_to_cr() {
@@ -387,16 +367,24 @@ mod tests {
     #[test]
     fn encodes_xterm_modifiers_and_alt_keys() {
         assert_eq!(
-            encode_key(Key::ArrowLeft, Modifiers::CTRL, false),
+            encode_keystroke(&ks("left", Modifiers::control()), false),
             Some(b"\x1b[1;5D".to_vec())
         );
         assert_eq!(
-            encode_key(Key::Tab, Modifiers::SHIFT, false),
+            encode_keystroke(&ks("tab", Modifiers::shift()), false),
             Some(b"\x1b[Z".to_vec())
         );
         assert_eq!(
-            encode_key(Key::B, Modifiers::ALT, false),
+            encode_keystroke(&ks("b", Modifiers::alt()), false),
             Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke(&ks("c", Modifiers::control()), false),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            encode_keystroke(&ks("x", Modifiers::control()), false),
+            Some(vec![0x18])
         );
     }
 
@@ -407,7 +395,7 @@ mod tests {
                 MouseEvent::Press(MouseBtn::Left),
                 9,
                 4,
-                Modifiers::NONE,
+                Modifiers::none(),
                 true
             ),
             Some(b"\x1b[<0;10;5M".to_vec())
@@ -417,13 +405,13 @@ mod tests {
                 MouseEvent::Release(MouseBtn::Left),
                 9,
                 4,
-                Modifiers::NONE,
+                Modifiers::none(),
                 true
             ),
             Some(b"\x1b[<0;10;5m".to_vec())
         );
         assert_eq!(
-            encode_mouse_event(MouseEvent::WheelUp, 0, 0, Modifiers::CTRL, true),
+            encode_mouse_event(MouseEvent::WheelUp, 0, 0, Modifiers::control(), true),
             Some(b"\x1b[<80;1;1M".to_vec())
         );
         assert_eq!(
@@ -431,7 +419,7 @@ mod tests {
                 MouseEvent::Press(MouseBtn::Right),
                 0,
                 0,
-                Modifiers::NONE,
+                Modifiers::none(),
                 false
             ),
             Some(vec![0x1b, b'[', b'M', 34, 33, 33])

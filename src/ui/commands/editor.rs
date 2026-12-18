@@ -1,692 +1,554 @@
 use std::path::PathBuf;
 
-use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Margin,
-    RichText, ScrollArea, Stroke, TextEdit, Vec2,
-};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
 
-use crate::commands::{Action, CommandItem, next_command_id};
-use crate::ui::file_picker::{FilePicker, PickResult};
-use crate::ui::icons::{icon_btn, paint_cross, paint_folder};
-use crate::ui::theme::{
-    BG_BAR, BG_CANVAS, BG_HOVER, BORDER_INPUT, BORDER_POPOVER, COLOR_CYAN, COLOR_ERROR,
-    COLOR_ONLINE, DANGER_BG, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY,
-};
-use crate::ui::widgets::{
-    FormRow, TextField, ghost_btn, hairline_h, input_frame, primary_btn, segmented_two,
-    toggle_switch,
-};
+use crate::commands::{Action, CommandItem};
+use crate::ui::theme::color_error;
 
-const HINT_COLOR: Color32 = Color32::from_rgb(0x5C, 0x63, 0x70);
-
-enum PickerKind {
-    RzFiles,
-    LuaScript,
-}
-
-#[derive(PartialEq)]
-struct DraftSnapshot {
+#[derive(PartialEq, Eq)]
+struct CmdSnapshot {
     group: String,
     name: String,
     pinned: bool,
     is_lua: bool,
-    body: String,
+    text: String,
     enter: bool,
     rz_files: Vec<PathBuf>,
+    script: String,
 }
 
-pub struct CmdEditorDraft {
+pub struct CmdEditorState {
     pub edit_idx: Option<usize>,
     pub id: String,
-    pub group: String,
-    pub name: String,
+    pub group_input: Entity<InputState>,
+    pub name_input: Entity<InputState>,
+    pub text_input: Entity<TextareaState>,
+    pub script_input: Entity<InputState>,
     pub pinned: bool,
     pub is_lua: bool,
-    pub body: String,
     pub enter: bool,
     pub rz_files: Vec<PathBuf>,
-    pub error: Option<String>,
-    confirm_delete: bool,
-    confirm_discard: bool,
-    focus_name_next: bool,
-    baseline: DraftSnapshot,
-    picker_kind: Option<PickerKind>,
-    picker: FilePicker,
+    pub validation_error: Option<String>,
+    pub confirm_delete: bool,
+    pub confirm_discard: bool,
+    initial: CmdSnapshot,
 }
 
-impl CmdEditorDraft {
-    fn snapshot(&self) -> DraftSnapshot {
-        DraftSnapshot {
-            group: self.group.clone(),
-            name: self.name.clone(),
-            pinned: self.pinned,
-            is_lua: self.is_lua,
-            body: self.body.clone(),
-            enter: self.enter,
-            rz_files: self.rz_files.clone(),
-        }
-    }
-
-    fn is_dirty(&self) -> bool {
-        self.snapshot() != self.baseline
-    }
-
-    pub fn new_empty(commands: &[CommandItem], default_group: Option<&str>) -> Self {
-        let mut draft = Self {
-            edit_idx: None,
-            id: next_command_id(commands),
-            group: default_group.unwrap_or("常用").to_string(),
+impl CmdEditorState {
+    pub fn new_blank(id: String, default_group: &str, window: &mut Window, cx: &mut App) -> Self {
+        let group_val = if default_group.is_empty() || default_group == "全部" {
+            "Diag".to_string()
+        } else {
+            default_group.to_string()
+        };
+        let initial = CmdSnapshot {
+            group: group_val.clone(),
             name: String::new(),
             pinned: false,
             is_lua: false,
-            body: String::new(),
+            text: String::new(),
             enter: true,
             rz_files: Vec::new(),
-            error: None,
+            script: String::new(),
+        };
+        let group_input = cx.new(|cx| InputState::new(window, cx).default_value(group_val));
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("命令名称"));
+        let text_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(5)
+                .placeholder("输入命令文本...")
+        });
+        let script_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("scripts/example.lua"));
+        name_input.update(cx, |i, cx| i.focus(window, cx));
+        Self {
+            edit_idx: None,
+            id,
+            group_input,
+            name_input,
+            text_input,
+            script_input,
+            pinned: false,
+            is_lua: false,
+            enter: true,
+            rz_files: Vec::new(),
+            validation_error: None,
             confirm_delete: false,
             confirm_discard: false,
-            focus_name_next: true,
-            baseline: DraftSnapshot {
-                group: String::new(),
-                name: String::new(),
-                pinned: false,
-                is_lua: false,
-                body: String::new(),
-                enter: true,
-                rz_files: Vec::new(),
-            },
-            picker_kind: None,
-            picker: FilePicker::new(),
-        };
-        draft.baseline = draft.snapshot();
-        draft
+            initial,
+        }
     }
 
-    pub fn from_item(idx: usize, item: &CommandItem) -> Self {
-        let (is_lua, body, enter, rz_files) = match &item.action {
+    pub fn from_item(
+        edit_idx: usize,
+        item: &CommandItem,
+        confirm_delete: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let (is_lua, text_val, enter, rz_files, script_val) = match &item.action {
             Action::Send {
                 text,
                 enter,
                 rz_files,
-            } => (false, text.clone(), *enter, rz_files.clone()),
-            Action::Lua { script } => {
-                (true, script.to_string_lossy().to_string(), true, Vec::new())
-            }
+            } => (false, text.clone(), *enter, rz_files.clone(), String::new()),
+            Action::Lua { script } => (
+                true,
+                String::new(),
+                true,
+                Vec::new(),
+                script.to_string_lossy().to_string(),
+            ),
         };
-        let mut draft = Self {
-            edit_idx: Some(idx),
-            id: item.id.clone(),
+        let initial = CmdSnapshot {
             group: item.group.clone(),
             name: item.name.clone(),
             pinned: item.pinned,
             is_lua,
-            body,
+            text: text_val.clone(),
+            enter,
+            rz_files: rz_files.clone(),
+            script: script_val.clone(),
+        };
+        let group_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(item.group.clone()));
+        let name_input = cx.new(|cx| InputState::new(window, cx).default_value(item.name.clone()));
+        let text_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(5)
+                .default_value(text_val)
+        });
+        let script_input = cx.new(|cx| InputState::new(window, cx).default_value(script_val));
+        Self {
+            edit_idx: Some(edit_idx),
+            id: item.id.clone(),
+            group_input,
+            name_input,
+            text_input,
+            script_input,
+            pinned: item.pinned,
+            is_lua,
             enter,
             rz_files,
-            error: None,
-            confirm_delete: false,
+            validation_error: None,
+            confirm_delete,
             confirm_discard: false,
-            focus_name_next: false,
-            baseline: DraftSnapshot {
-                group: String::new(),
-                name: String::new(),
-                pinned: false,
-                is_lua: false,
-                body: String::new(),
-                enter: true,
-                rz_files: Vec::new(),
-            },
-            picker_kind: None,
-            picker: FilePicker::new(),
+            initial,
+        }
+    }
+
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        let cur = CmdSnapshot {
+            group: self.group_input.read(cx).value().to_string(),
+            name: self.name_input.read(cx).value().to_string(),
+            pinned: self.pinned,
+            is_lua: self.is_lua,
+            text: self.text_input.read(cx).value().to_string(),
+            enter: self.enter,
+            rz_files: self.rz_files.clone(),
+            script: self.script_input.read(cx).value().to_string(),
         };
-        draft.baseline = draft.snapshot();
-        draft
+        cur != self.initial
     }
 
-    pub fn from_new_item(item: &CommandItem) -> Self {
-        let mut draft = Self::from_item(0, item);
-        draft.edit_idx = None;
-        draft.focus_name_next = true;
-        draft
-    }
-
-    pub fn from_item_for_delete(idx: usize, item: &CommandItem) -> Self {
-        let mut draft = Self::from_item(idx, item);
-        draft.confirm_delete = true;
-        draft
-    }
-
-    fn request_close(&mut self) {
-        if self.is_dirty() && !self.confirm_discard {
-            self.confirm_discard = true;
-        }
-    }
-
-    fn can_close(&self) -> bool {
-        !self.is_dirty() || self.confirm_discard
-    }
-
-    fn poll_picker(&mut self) {
-        let Some(result) = self.picker.poll() else {
-            return;
-        };
-        let Some(kind) = self.picker_kind.take() else {
-            return;
-        };
-        match (kind, result) {
-            (PickerKind::RzFiles, PickResult::Picked(paths)) => {
-                for p in paths {
-                    if !self.rz_files.contains(&p) {
-                        self.rz_files.push(p);
-                    }
-                }
-                if !self.rz_files.is_empty() && self.body.trim().is_empty() {
-                    self.body = "rz -y".to_string();
-                }
-            }
-            (PickerKind::LuaScript, PickResult::Picked(paths)) => {
-                if let Some(path) = paths.into_iter().next() {
-                    self.body = path.to_string_lossy().to_string();
-                }
-            }
-            (_, PickResult::Cancelled) => {}
-        }
-    }
-
-    fn spawn_rz_picker(&mut self, ctx: egui::Context) {
-        if self.picker.is_pending() {
-            return;
-        }
-        if self.picker.pick_files(&ctx) {
-            self.picker_kind = Some(PickerKind::RzFiles);
-        }
-    }
-
-    fn spawn_lua_picker(&mut self, ctx: egui::Context) {
-        if self.picker.is_pending() {
-            return;
-        }
-        if self.picker.pick_lua_script(&ctx) {
-            self.picker_kind = Some(PickerKind::LuaScript);
-        }
-    }
-
-    fn build(&self) -> Result<CommandItem, String> {
-        let name = self.name.trim();
-        let group = self.group.trim();
-        let body = self.body.trim();
-        if name.is_empty() {
-            return Err("请填写命令名称".to_string());
-        }
+    pub fn build_command(&self, cx: &App) -> Result<CommandItem, String> {
+        let group = self.group_input.read(cx).value().trim().to_string();
+        let name = self.name_input.read(cx).value().trim().to_string();
         if group.is_empty() {
-            return Err("请填写分组名称".to_string());
+            return Err("分组不能为空".to_string());
         }
-        if body.is_empty() {
-            return Err("请填写命令内容或脚本路径".to_string());
+        if name.is_empty() {
+            return Err("名称不能为空".to_string());
         }
         let action = if self.is_lua {
+            let script = self.script_input.read(cx).value().trim().to_string();
+            if script.is_empty() {
+                return Err("Lua 脚本路径不能为空".to_string());
+            }
             Action::Lua {
-                script: PathBuf::from(body),
+                script: PathBuf::from(script),
             }
         } else {
+            let text = self.text_input.read(cx).value().to_string();
+            if text.trim().is_empty() {
+                return Err("命令内容不能为空".to_string());
+            }
             Action::Send {
-                text: self.body.clone(),
+                text,
                 enter: self.enter,
                 rz_files: self.rz_files.clone(),
             }
         };
         Ok(CommandItem {
             id: self.id.clone(),
-            group: group.to_string(),
-            name: name.to_string(),
+            group,
+            name,
             pinned: self.pinned,
             action,
         })
     }
 }
 
-pub enum EditorOutcome {
-    None,
-    Save(Option<usize>, CommandItem),
-    Delete(usize),
-    Close,
+pub enum EditorUiAction {
+    Save,
+    Cancel,
+    ConfirmDiscard,
+    CancelDiscard,
+    TogglePinned,
+    SetLua(bool),
+    ToggleEnter,
+    PickRzFiles,
+    RemoveRzFile(usize),
+    PickLuaScript,
+    RequestDelete,
+    ConfirmDelete,
+    CancelDelete,
 }
 
-pub fn show_inline_editor(
-    ui: &mut egui::Ui,
-    draft: &mut CmdEditorDraft,
-    existing_groups: &[String],
-) -> EditorOutcome {
-    draft.poll_picker();
-    if draft.error.is_some() && draft.build().is_ok() {
-        draft.error = None;
-    }
-    if !draft.picker.is_pending()
-        && ui
-            .ctx()
-            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-    {
-        if draft.can_close() {
-            return EditorOutcome::Close;
-        }
-        draft.request_close();
-    }
-    let save_shortcut = !draft.picker.is_pending()
-        && ui
-            .ctx()
-            .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Enter));
+pub fn render_inline_editor<F>(editor: &CmdEditorState, on_action: F, cx: &App) -> impl IntoElement
+where
+    F: Fn(EditorUiAction, &mut Window, &mut App) + Clone + 'static,
+{
+    let theme = cx.theme();
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+    let border = theme.border;
+    let secondary = theme.secondary;
 
-    let mut outcome = EditorOutcome::None;
+    let title = if editor.edit_idx.is_some() {
+        "编辑命令"
+    } else {
+        "新建命令"
+    };
+    let on_cancel = on_action.clone();
+    let on_save = on_action.clone();
+    let on_pin = on_action.clone();
+    let on_mode_send = on_action.clone();
+    let on_mode_lua = on_action.clone();
+    let on_enter = on_action.clone();
+    let on_pick_rz = on_action.clone();
+    let on_pick_lua = on_action.clone();
+    let on_req_del = on_action.clone();
+    let on_conf_del = on_action.clone();
+    let on_canc_del = on_action.clone();
+    let on_conf_disc = on_action.clone();
+    let on_canc_disc = on_action.clone();
 
-    Frame::NONE
-        .fill(SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, BORDER_POPOVER))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 7.0;
+    let rz_rows: Vec<AnyElement> = editor
+        .rz_files
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let on_rem = on_action.clone();
+            let display = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| path.display().to_string());
+            h_flex()
+                .w_full()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(secondary)
+                .border_1()
+                .border_color(border)
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(fg)
+                        .truncate()
+                        .child(display),
+                )
+                .child(
+                    Button::new(("cmd-rz-rem", i))
+                        .ghost()
+                        .xsmall()
+                        .icon(LucideIcon::X)
+                        .on_click(move |_, window, cx| {
+                            on_rem(EditorUiAction::RemoveRzFile(i), window, cx);
+                        }),
+                )
+                .into_any_element()
+        })
+        .collect();
 
-            ui.horizontal(|ui| {
-                let title = if draft.edit_idx.is_some() {
-                    "编辑命令"
-                } else {
-                    "新建命令"
-                };
-                ui.label(RichText::new(title).color(TEXT_PRIMARY).size(12.0).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_btn(
-                        ui,
-                        Vec2::splat(20.0),
-                        false,
-                        TEXT_MUTED,
-                        TEXT_PRIMARY,
-                        paint_cross,
-                    )
-                    .on_hover_text("关闭 (Esc)")
-                    .clicked()
-                    {
-                        if draft.can_close() {
-                            outcome = EditorOutcome::Close;
-                        } else {
-                            draft.request_close();
-                        }
-                    }
-                    ui.label(
-                        RichText::new("Ctrl+Enter 保存")
-                            .color(HINT_COLOR)
-                            .size(10.0),
-                    );
-                });
-            });
-
-            hairline_h(ui);
-
-            let name_response = editor_row(
-                ui,
-                &draft.id,
-                "名称",
-                "cmd_name",
-                &mut draft.name,
-                "查看系统日志",
-            );
-            if draft.focus_name_next {
-                draft.focus_name_next = false;
-                name_response.request_focus();
-            }
-            editor_row(ui, &draft.id, "分组", "cmd_group", &mut draft.group, "常用");
-            if !existing_groups.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    let max_chip_width = ui.available_width();
-                    for g in existing_groups {
-                        let active = draft.group.trim() == g;
-                        let (bg, fg) = if active {
-                            (BG_HOVER, COLOR_CYAN)
-                        } else {
-                            (BG_BAR, TEXT_MUTED)
-                        };
-                        let chip = Button::new(RichText::new(g).color(fg).size(10.5))
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0, BORDER_INPUT))
-                            .corner_radius(CornerRadius::same(3))
-                            .truncate();
-                        let text_width = ui
-                            .painter()
-                            .layout_no_wrap(g.clone(), egui::FontId::proportional(10.5), fg)
-                            .size()
-                            .x;
-                        if ui
-                            .add_sized(
-                                Vec2::new((text_width + 16.0).min(max_chip_width), 18.0),
-                                chip,
-                            )
-                            .on_hover_text(g)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            draft.group = g.clone();
-                        }
-                    }
-                });
-            }
-
-            FormRow::new("类型")
-                .label_width(40.0)
-                .align_right()
-                .spacing(6.0)
-                .show(ui, |ui| {
-                    segmented_two(ui, "发送", "Lua", &mut draft.is_lua);
-                });
-
-            if draft.is_lua {
-                FormRow::new("脚本")
-                    .label_width(40.0)
-                    .align_right()
-                    .spacing(6.0)
-                    .show(ui, |ui| {
-                        let id = Id::new(("takt_cmd_lua_path", draft.id.as_str()));
-                        let width = (ui.available_width() - 32.0).max(24.0);
-                        TextField::new(id, &mut draft.body)
-                            .width(width)
-                            .hint("scripts/batch_flash.lua")
-                            .font(egui::FontId::monospace(11.5))
-                            .hint_size(11.5)
-                            .hint_color(HINT_COLOR)
-                            .margin(Margin::symmetric(7, 4))
-                            .show(ui);
-                        if icon_btn(
-                            ui,
-                            Vec2::new(26.0, 24.0),
-                            false,
-                            TEXT_MUTED,
-                            COLOR_CYAN,
-                            paint_folder,
+    v_flex()
+        .size_full()
+        .bg(theme.sidebar)
+        .border_l_1()
+        .border_color(border)
+        .child(
+            h_flex()
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(title),
+                )
+                .child(
+                    Button::new("cmd-ed-close")
+                        .ghost()
+                        .small()
+                        .icon(LucideIcon::X)
+                        .on_click(move |_, window, cx| {
+                            on_cancel(EditorUiAction::Cancel, window, cx);
+                        }),
+                ),
+        )
+        .child(
+            v_flex()
+                .id("cmd-ed-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(14.0))
+                .gap(px(12.0))
+                .child(form_field(
+                    "名称",
+                    Input::new(&editor.name_input).small(),
+                    muted,
+                ))
+                .child(form_field(
+                    "分组",
+                    Input::new(&editor.group_input).small(),
+                    muted,
+                ))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(muted).child("置顶星标"))
+                        .child(Switch::new("cmd-ed-pin").checked(editor.pinned).on_click(
+                            move |_, window, cx| {
+                                on_pin(EditorUiAction::TogglePinned, window, cx);
+                            },
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("cmd-ed-type-send")
+                                .small()
+                                .flex_1()
+                                .label("发送命令")
+                                .when(!editor.is_lua, |b| b.primary())
+                                .when(editor.is_lua, |b| b.outline())
+                                .on_click(move |_, window, cx| {
+                                    on_mode_send(EditorUiAction::SetLua(false), window, cx);
+                                }),
                         )
-                        .on_hover_text("浏览 Lua 脚本...")
-                        .clicked()
-                        {
-                            draft.spawn_lua_picker(ui.ctx().clone());
-                        }
-                    });
-            } else {
-                multiline_editor_row(
-                    ui,
-                    &draft.id,
-                    "命令",
-                    &mut draft.body,
-                    "支持多行命令，如：\ncd /var/log\ntail -n 50 syslog",
-                );
-                toggle_switch(ui, &mut draft.enter, "末尾自动回车 (\\r)", COLOR_ONLINE);
-                show_rz_files_section(ui, draft);
-            }
-
-            if let Some(err) = &draft.error {
-                ui.label(RichText::new(err).color(COLOR_ERROR).size(11.5));
-            }
-            if draft.confirm_discard {
-                ui.label(
-                    RichText::new("有未保存更改，再按一次 Esc 或点击关闭将放弃")
-                        .color(COLOR_ERROR)
-                        .size(11.5),
-                );
-            }
-
-            hairline_h(ui);
-
-            ui.horizontal(|ui| {
-                if let Some(idx) = draft.edit_idx {
-                    let (del_text, del_bg) = if draft.confirm_delete {
-                        ("确认", DANGER_BG)
-                    } else {
-                        ("删除", Color32::TRANSPARENT)
-                    };
-                    let del_btn = Button::new(
-                        RichText::new(del_text)
-                            .color(COLOR_ERROR)
-                            .size(12.0)
-                            .strong(),
+                        .child(
+                            Button::new("cmd-ed-type-lua")
+                                .small()
+                                .flex_1()
+                                .label("Lua 脚本")
+                                .when(editor.is_lua, |b| b.primary())
+                                .when(!editor.is_lua, |b| b.outline())
+                                .on_click(move |_, window, cx| {
+                                    on_mode_lua(EditorUiAction::SetLua(true), window, cx);
+                                }),
+                        ),
+                )
+                .when(!editor.is_lua, |col| {
+                    col.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.0))
+                            .child(div().text_xs().text_color(muted).child("命令内容"))
+                            .child(div().w_full().child(Textarea::new(&editor.text_input))),
                     )
-                    .fill(del_bg)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(0.0, 24.0));
-                    if ui
-                        .add(del_btn)
-                        .on_hover_text(if draft.confirm_delete {
-                            "再次点击删除命令"
-                        } else {
-                            "删除命令"
-                        })
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        if draft.confirm_delete {
-                            outcome = EditorOutcome::Delete(idx);
-                        } else {
-                            draft.confirm_delete = true;
-                        }
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().text_color(muted).child("自动回车"))
+                            .child(Switch::new("cmd-ed-enter").checked(editor.enter).on_click(
+                                move |_, window, cx| {
+                                    on_enter(EditorUiAction::ToggleEnter, window, cx);
+                                },
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.0))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_xs().text_color(muted).child("绑定 rz 文件"))
+                                    .child(
+                                        Button::new("cmd-ed-pick-rz")
+                                            .outline()
+                                            .xsmall()
+                                            .icon(LucideIcon::Plus)
+                                            .label("添加")
+                                            .on_click(move |_, window, cx| {
+                                                on_pick_rz(EditorUiAction::PickRzFiles, window, cx);
+                                            }),
+                                    ),
+                            )
+                            .children(rz_rows),
+                    )
+                })
+                .when(editor.is_lua, |col| {
+                    col.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.0))
+                            .child(div().text_xs().text_color(muted).child("脚本路径"))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap(px(6.0))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&editor.script_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("cmd-ed-pick-lua")
+                                            .outline()
+                                            .small()
+                                            .icon(LucideIcon::FolderOpen)
+                                            .on_click(move |_, window, cx| {
+                                                on_pick_lua(
+                                                    EditorUiAction::PickLuaScript,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                            ),
+                    )
+                })
+                .when_some(editor.validation_error.as_ref(), |col, err| {
+                    col.child(div().text_xs().text_color(color_error()).child(err.clone()))
+                }),
+        )
+        .child(if editor.confirm_discard {
+            h_flex()
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .gap(px(8.0))
+                .items_center()
+                .justify_between()
+                .border_t_1()
+                .border_color(border)
+                .child(div().text_xs().text_color(muted).child("放弃未保存改动？"))
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("cmd-ed-disc-confirm")
+                                .danger()
+                                .small()
+                                .label("放弃")
+                                .on_click(move |_, window, cx| {
+                                    on_conf_disc(EditorUiAction::ConfirmDiscard, window, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("cmd-ed-disc-cancel")
+                                .outline()
+                                .small()
+                                .label("继续编辑")
+                                .on_click(move |_, window, cx| {
+                                    on_canc_disc(EditorUiAction::CancelDiscard, window, cx);
+                                }),
+                        ),
+                )
+        } else {
+            h_flex()
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .gap(px(8.0))
+                .items_center()
+                .justify_between()
+                .border_t_1()
+                .border_color(border)
+                .child(if editor.edit_idx.is_some() {
+                    if editor.confirm_delete {
+                        h_flex()
+                            .gap(px(6.0))
+                            .child(
+                                Button::new("cmd-ed-del-confirm")
+                                    .danger()
+                                    .small()
+                                    .label("确认删除")
+                                    .on_click(move |_, window, cx| {
+                                        on_conf_del(EditorUiAction::ConfirmDelete, window, cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new("cmd-ed-del-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(move |_, window, cx| {
+                                        on_canc_del(EditorUiAction::CancelDelete, window, cx);
+                                    }),
+                            )
+                            .into_any_element()
+                    } else {
+                        Button::new("cmd-ed-del")
+                            .ghost()
+                            .small()
+                            .label("删除")
+                            .text_color(color_error())
+                            .on_click(move |_, window, cx| {
+                                on_req_del(EditorUiAction::RequestDelete, window, cx);
+                            })
+                            .into_any_element()
                     }
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let save_clicked = primary_btn(ui, "保存", [58.0, 24.0]).clicked();
-                    if save_shortcut || save_clicked {
-                        match draft.build() {
-                            Ok(item) => outcome = EditorOutcome::Save(draft.edit_idx, item),
-                            Err(err) => draft.error = Some(err),
-                        }
-                    }
-                    if ghost_btn(ui, "取消", TEXT_MUTED, [46.0, 24.0]).clicked() {
-                        if draft.can_close() {
-                            outcome = EditorOutcome::Close;
-                        } else {
-                            draft.request_close();
-                        }
-                    }
-                });
-            });
-        });
-
-    outcome
-}
-
-fn editor_row(
-    ui: &mut egui::Ui,
-    draft_id: &str,
-    label: &str,
-    id_salt: &str,
-    value: &mut String,
-    hint: &str,
-) -> egui::Response {
-    FormRow::new(label)
-        .label_width(40.0)
-        .align_right()
-        .spacing(6.0)
-        .show(ui, |ui| {
-            let id = Id::new(("takt_cmd_ed", id_salt, draft_id));
-            TextField::new(id, value)
-                .width(ui.available_width())
-                .hint(hint)
-                .font(egui::FontId::monospace(11.5))
-                .hint_size(11.5)
-                .hint_color(HINT_COLOR)
-                .margin(Margin::symmetric(7, 4))
-                .show(ui)
+                } else {
+                    div().into_any_element()
+                })
+                .child(
+                    Button::new("cmd-ed-save")
+                        .primary()
+                        .small()
+                        .label("保存")
+                        .on_click(move |_, window, cx| {
+                            on_save(EditorUiAction::Save, window, cx);
+                        }),
+                )
         })
 }
 
-fn show_rz_files_section(ui: &mut egui::Ui, draft: &mut CmdEditorDraft) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new("绑定 rz 文件").color(TEXT_MUTED).size(12.0));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let pick_btn = Button::new(RichText::new("选择文件").color(COLOR_CYAN).size(11.5))
-                .fill(BG_HOVER)
-                .stroke(Stroke::new(1.0, BORDER_INPUT))
-                .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(60.0, 21.0));
-            if ui
-                .add(pick_btn)
-                .on_hover_text("支持多选，触发 rz 时自动按序静默直传")
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
-                draft.spawn_rz_picker(ui.ctx().clone());
-            }
-            if !draft.rz_files.is_empty()
-                && ghost_btn(ui, "清空", TEXT_MUTED, [32.0, 21.0]).clicked()
-            {
-                draft.rz_files.clear();
-            }
-        });
-    });
-
-    if !draft.rz_files.is_empty() {
-        let mut remove_idx: Option<usize> = None;
-        Frame::NONE
-            .fill(BG_CANVAS)
-            .stroke(Stroke::new(1.0, BORDER_INPUT))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(6, 4))
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("takt_cmd_rz_files_scroll")
-                    .max_height(78.0)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        for (idx, path) in draft.rz_files.iter().enumerate() {
-                            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-                            let full = path.display().to_string();
-                            ui.horizontal(|ui| {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if icon_btn(
-                                        ui,
-                                        Vec2::splat(16.0),
-                                        false,
-                                        TEXT_MUTED,
-                                        COLOR_ERROR,
-                                        paint_cross,
-                                    )
-                                    .on_hover_text("移除文件")
-                                    .clicked()
-                                    {
-                                        remove_idx = Some(idx);
-                                    }
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(fname)
-                                                .color(TEXT_PRIMARY)
-                                                .monospace()
-                                                .size(11.0),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(full);
-                                });
-                            });
-                        }
-                    });
-            });
-        if let Some(idx) = remove_idx {
-            draft.rz_files.remove(idx);
-        }
-    }
-}
-
-fn multiline_editor_row(
-    ui: &mut egui::Ui,
-    draft_id: &str,
-    label: &str,
-    value: &mut String,
-    hint: &str,
-) {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        ui.label(RichText::new(label).color(TEXT_MUTED).size(12.0));
-        let id = Id::new(("takt_cmd_body_multiline", draft_id));
-        let focused = ui.ctx().memory(|m| m.has_focus(id));
-        input_frame(BG_CANVAS, focused, 4, Margin::symmetric(7, 5)).show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("takt_cmd_multiline_scroll")
-                .max_height(110.0)
-                .show(ui, |ui| {
-                    let edit = TextEdit::multiline(value)
-                        .id(id)
-                        .frame(Frame::NONE)
-                        .desired_width(ui.available_width())
-                        .desired_rows(3)
-                        .hint_text(RichText::new(hint).color(HINT_COLOR).size(11.5))
-                        .font(egui::FontId::monospace(11.5))
-                        .text_color(TEXT_PRIMARY);
-                    ui.add(edit);
-                });
-        });
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::CmdEditorDraft;
-    use crate::commands::{Action, CommandItem, duplicate_command};
-
-    fn sample() -> CommandItem {
-        CommandItem {
-            id: "cmd_001".to_string(),
-            group: "Diag".to_string(),
-            name: "Check".to_string(),
-            pinned: false,
-            action: Action::Send {
-                text: "uname -a".to_string(),
-                enter: true,
-                rz_files: Vec::new(),
-            },
-        }
-    }
-
-    #[test]
-    fn dirty_draft_requires_a_second_close_request() {
-        let mut draft = CmdEditorDraft::from_item(0, &sample());
-        assert!(!draft.is_dirty());
-        assert!(draft.can_close());
-
-        draft.name.push_str(" host");
-        assert!(draft.is_dirty());
-        assert!(!draft.can_close());
-        draft.request_close();
-        assert!(draft.confirm_discard);
-        assert!(draft.can_close());
-    }
-
-    #[test]
-    fn new_copy_and_delete_drafts_start_in_the_right_state() {
-        let commands = vec![sample()];
-        let new_draft = CmdEditorDraft::new_empty(&commands, Some("Diag"));
-        assert_eq!(new_draft.id, "cmd_002");
-        assert_eq!(new_draft.group, "Diag");
-        assert!(new_draft.focus_name_next);
-        assert!(!new_draft.is_dirty());
-
-        let copy = duplicate_command(&commands, 0).expect("copy");
-        let copy_draft = CmdEditorDraft::from_new_item(&copy);
-        assert_eq!(copy_draft.edit_idx, None);
-        assert!(copy_draft.focus_name_next);
-        assert_eq!(copy_draft.id, copy.id);
-
-        let delete_draft = CmdEditorDraft::from_item_for_delete(0, &commands[0]);
-        assert!(delete_draft.confirm_delete);
-        assert!(!delete_draft.is_dirty());
-
-        let mut lua = sample();
-        lua.action = Action::Lua {
-            script: PathBuf::from("scripts/check.lua"),
-        };
-        let lua_draft = CmdEditorDraft::from_item(0, &lua);
-        assert!(lua_draft.is_lua);
-        assert!(!lua_draft.is_dirty());
-        assert!(lua_draft.build().is_ok());
-    }
+fn form_field(label: &'static str, input: impl IntoElement, muted: Hsla) -> impl IntoElement {
+    v_flex()
+        .w_full()
+        .gap(px(4.0))
+        .child(div().text_xs().text_color(muted).child(label))
+        .child(div().w_full().child(input))
 }

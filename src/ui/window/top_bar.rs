@@ -1,742 +1,458 @@
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, Frame, Id, Margin, Pos2, Rect, RichText,
-    ScrollArea, Sense, Shape, Stroke, TextEdit, Vec2,
-};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
 
-use super::address_popup::{filtered_history, selected_suggestion_action, show_suggestions_popup};
-use super::frame::{handle_titlebar_drag, is_window_maximized, show_window_controls_rtl};
-use crate::config::{AppConfig, is_short_code_input, short_code_hint};
-use crate::connections::{SavedConnection, filter_saved_connections};
+use crate::config::{AppConfig, is_short_code_input};
 use crate::ssh::session::SessionState;
-use crate::ui::icons::{
-    icon_btn, paint_arrow_right, paint_chevron_down, paint_chevron_left, paint_chevron_right,
-    paint_chevron_up, paint_cross, paint_grid, paint_plus, paint_sidebar, paint_sliders,
-    paint_terminal_badge,
-};
-use crate::ui::theme::{
-    BG_BAR, BG_CANVAS, BG_HOVER, BORDER_SUBTLE, COLOR_CONNECTING, COLOR_CYAN, COLOR_ERROR,
-    COLOR_IDLE, COLOR_ONLINE, DANGER_BG, TEXT_MUTED, TEXT_PRIMARY,
-};
-use crate::ui::widgets::{hairline_v, input_frame, menu_item, pulse_alpha};
+use crate::ui::theme::{color_connecting, color_cyan, color_error, color_idle, color_online};
 
-const TOP_BAR_HEIGHT: f32 = 38.0;
+pub const HEADER_HEIGHT: f32 = 44.0;
 
-pub struct TabVisual {
-    pub label: String,
-    pub tooltip: Option<String>,
-    pub state: SessionState,
-    pub has_target: bool,
-    pub active: bool,
-    pub lua_waiting: bool,
-    pub lua_failed: bool,
-}
-
+#[derive(Debug, Clone)]
 pub enum TopBarAction {
-    None,
-    ConnectInput,
+    Connect,
     ConnectHistory(String),
     ConnectSaved(usize),
     NewSavedConnection,
     EditSavedConnection(usize),
     DeleteSavedConnection(usize),
     SaveAddressAsConnection,
+    SaveTabConnection(usize),
+    DuplicateTab(usize),
+    ToggleSuggestions,
     SelectTab(usize),
     CloseTab(usize),
-    CloseOtherTabs(usize),
-    DuplicateTab(usize),
-    ReconnectTab(usize),
-    ClearTab(usize),
-    SaveTabConnection(usize),
-    MoveTab(usize, i32),
     NewTab,
     ToggleViewMode,
-    StepGridPage(i32),
+    GridPrevPage,
+    GridNextPage,
+    ToggleBroadcast,
     ToggleCmdPanel,
     ToggleSettings,
 }
 
-pub struct TopBarState<'a> {
+pub struct TabVisual {
+    pub id: u64,
+    pub label: String,
+    pub tooltip: Option<String>,
+    pub state: SessionState,
+    pub active: bool,
+    pub lua_waiting: bool,
+    pub lua_failed: bool,
+    pub can_save: bool,
+}
+
+pub struct TopBarRenderState<'a> {
     pub config: &'a AppConfig,
-    pub target_input: &'a mut String,
-    pub focus_target_input: &'a mut bool,
-    pub history: &'a [String],
-    pub saved_connections: &'a [SavedConnection],
+    pub address_input: &'a Entity<InputState>,
+    pub address_text: &'a str,
     pub tabs: &'a [TabVisual],
-    pub grid_mode: bool,
-    pub grid_page: Option<(usize, usize)>,
+    pub is_grid: bool,
+    pub grid_page: usize,
+    pub grid_total_pages: usize,
     pub cmd_panel_open: bool,
-    pub config_open: bool,
-    pub history_open: &'a mut bool,
-    pub history_selected: &'a mut Option<usize>,
-    pub scroll_active_tab: bool,
+    pub settings_open: bool,
 }
 
-pub fn show_top_bar(ui: &mut egui::Ui, state: TopBarState<'_>) -> TopBarAction {
-    let TopBarState {
-        config,
-        target_input,
-        focus_target_input,
-        history,
-        saved_connections,
-        tabs,
-        grid_mode,
-        grid_page,
-        cmd_panel_open,
-        config_open,
-        history_open,
-        history_selected,
-        scroll_active_tab,
-    } = state;
-    let mut action = TopBarAction::None;
-    let mut input_rect = Rect::NOTHING;
-    let mut scroll_history_selection = false;
-    let mut history_navigation = 0;
-    let is_maximized = is_window_maximized(ui.ctx());
-    let edit_id = Id::new("takt_target_input");
-    let input_focused = ui.ctx().memory(|m| m.has_focus(edit_id));
-    if !*history_open {
-        *history_selected = None;
-    }
-    if input_focused || *focus_target_input || *history_open {
-        let (up, down, escape) = ui.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            )
-        });
-        if escape {
-            *history_open = false;
-            *history_selected = None;
-            *focus_target_input = true;
-        } else if up || down {
-            let total = filter_saved_connections(saved_connections, target_input).len()
-                + filtered_history(history, target_input).len();
-            if total > 0 {
-                history_navigation = if down { 1 } else { -1 };
-            }
-        }
-    }
-    let frame = Frame::NONE
-        .fill(BG_BAR)
-        .inner_margin(Margin::symmetric(8, 5));
-
-    let bar_resp = egui::Panel::top("takt_top_bar")
-        .exact_size(TOP_BAR_HEIGHT)
-        .frame(frame)
-        .show_separator_line(false)
-        .show(ui, |ui| {
-            let (_, controls_action) = egui::Sides::new()
-                .height(28.0)
-                .spacing(6.0)
-                .shrink_left()
-                .show(
-                    ui,
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let show_brand_label = ui.available_width() >= 550.0;
-                        let brand = ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (logo_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                            paint_terminal_badge(
-                                ui.painter(),
-                                logo_rect.center(),
-                                20.0,
-                                COLOR_CYAN,
-                            );
-                            if show_brand_label {
-                                ui.label(
-                                    RichText::new("Takt")
-                                        .color(TEXT_PRIMARY)
-                                        .size(13.5)
-                                        .strong(),
-                                );
-                            }
-                        });
-                        handle_titlebar_drag(ui, brand.response.rect, "brand", is_maximized);
-                        let address_width = (ui.available_width() * 0.40).clamp(148.0, 242.0);
-                        let show_prefix = address_width >= 190.0
-                            && is_short_code_input(target_input, &config.connection.ip_prefix);
-                        let prefix_width = if show_prefix {
-                            ui.fonts_mut(|f| {
-                                f.layout_no_wrap(
-                                    config.connection.ip_prefix.clone(),
-                                    egui::FontId::monospace(12.5),
-                                    TEXT_MUTED,
-                                )
-                                .size()
-                                .x
-                            })
-                            .min(address_width - 104.0)
-                        } else {
-                            0.0
-                        };
-                        let mut prefix_clicked = false;
-
-                        let pill_resp = input_frame(
-                            BG_CANVAS,
-                            input_focused,
-                            5,
-                            Margin::symmetric(8, 3),
-                        )
-                        .show(ui, |ui| {
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                if show_prefix {
-                                    let prefix_resp = ui
-                                        .add_sized(
-                                            Vec2::new(prefix_width, 18.0),
-                                            egui::Label::new(
-                                                RichText::new(&config.connection.ip_prefix)
-                                                    .color(TEXT_MUTED)
-                                                    .monospace()
-                                                    .size(12.5),
-                                            )
-                                            .truncate()
-                                            .halign(Align::Min)
-                                            .sense(Sense::click()),
-                                        )
-                                        .on_hover_cursor(CursorIcon::Text);
-                                    if prefix_resp.clicked() {
-                                        prefix_clicked = true;
-                                    }
-                                }
-                                let edit = TextEdit::singleline(target_input)
-                                    .id(edit_id)
-                                    .frame(Frame::NONE)
-                                    .desired_width(
-                                        (address_width
-                                            - 16.0
-                                            - if show_prefix { prefix_width + 2.0 } else { 0.0 }
-                                            - 40.0)
-                                            .max(36.0),
-                                    )
-                                    .min_size(Vec2::ZERO)
-                                    .hint_text(
-                                        RichText::new(if show_prefix {
-                                            short_code_hint(&config.connection.ip_prefix)
-                                        } else {
-                                            "地址 / 短码"
-                                        })
-                                        .color(COLOR_IDLE)
-                                        .monospace()
-                                        .size(12.0),
-                                    )
-                                    .font(egui::FontId::monospace(12.5))
-                                    .text_color(TEXT_PRIMARY);
-                                let resp = ui.add(edit);
-                                if prefix_clicked || *focus_target_input {
-                                    *focus_target_input = false;
-                                    resp.request_focus();
-                                }
-                                if resp.changed() {
-                                    let saved_matches =
-                                        filter_saved_connections(saved_connections, target_input);
-                                    *history_selected = (!target_input.trim().is_empty()
-                                        && !saved_matches.is_empty())
-                                    .then_some(0);
-                                    *history_open =
-                                        !saved_connections.is_empty() || !history.is_empty();
-                                }
-                                if history_navigation != 0 {
-                                    let saved_matches =
-                                        filter_saved_connections(saved_connections, target_input);
-                                    let recent_matches = filtered_history(history, target_input);
-                                    let total = saved_matches.len() + recent_matches.len();
-                                    if total > 0 {
-                                        *history_selected = Some(match *history_selected {
-                                            Some(index) if history_navigation > 0 => {
-                                                (index + 1).min(total - 1)
-                                            }
-                                            Some(index) => index.min(total - 1).saturating_sub(1),
-                                            None if history_navigation > 0 => 0,
-                                            None => total - 1,
-                                        });
-                                        *history_open = true;
-                                        resp.request_focus();
-                                        scroll_history_selection = true;
-                                    }
-                                }
-                                if resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                {
-                                    ui.input_mut(|i| {
-                                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                                    });
-                                    let saved_matches =
-                                        filter_saved_connections(saved_connections, target_input);
-                                    let recent_matches = filtered_history(history, target_input);
-                                    if let Some(chosen) = selected_suggestion_action(
-                                        &saved_matches,
-                                        &recent_matches,
-                                        *history_selected,
-                                    ) {
-                                        action = chosen;
-                                    } else if !target_input.trim().is_empty() {
-                                        action = TopBarAction::ConnectInput;
-                                    }
-                                    *history_open = false;
-                                    *history_selected = None;
-                                }
-                                if ui
-                                    .add_enabled_ui(!target_input.trim().is_empty(), |ui| {
-                                        icon_btn(
-                                            ui,
-                                            Vec2::new(18.0, 18.0),
-                                            false,
-                                            COLOR_CYAN,
-                                            COLOR_CYAN,
-                                            paint_arrow_right,
-                                        )
-                                    })
-                                    .inner
-                                    .on_hover_text("连接 (Enter)")
-                                    .clicked()
-                                {
-                                    let saved_matches =
-                                        filter_saved_connections(saved_connections, target_input);
-                                    let recent_matches = filtered_history(history, target_input);
-                                    let chosen = selected_suggestion_action(
-                                        &saved_matches,
-                                        &recent_matches,
-                                        *history_selected,
-                                    );
-                                    *history_open = false;
-                                    *history_selected = None;
-                                    action = chosen.unwrap_or(TopBarAction::ConnectInput);
-                                }
-                                if icon_btn(
-                                    ui,
-                                    Vec2::new(18.0, 18.0),
-                                    *history_open,
-                                    TEXT_MUTED,
-                                    COLOR_CYAN,
-                                    if *history_open {
-                                        paint_chevron_up
-                                    } else {
-                                        paint_chevron_down
-                                    },
-                                )
-                                .on_hover_text("连接列表")
-                                .clicked()
-                                {
-                                    *history_open = !*history_open;
-                                    *history_selected = None;
-                                    resp.request_focus();
-                                }
-                            });
-                        });
-                        input_rect = pill_resp.response.rect;
-
-                        ui.add_space(2.0);
-                        hairline_v(ui, 16.0);
-
-                        let tabs_max_w = (ui.available_width() - 32.0).max(0.0);
-                        let tab_count = tabs.len();
-                        let tab_scroll = ScrollArea::horizontal()
-                            .id_salt("takt_tab_scroll")
-                            .max_width(tabs_max_w)
-                            .min_scrolled_width(0.0)
-                            .auto_shrink([false, true])
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                            )
-                            .show(ui, |ui| {
-                                ui.horizontal_centered(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    for (idx, tab) in tabs.iter().enumerate() {
-                                        let tab_action = show_tab_pill(
-                                            ui,
-                                            idx,
-                                            tab,
-                                            tab_count,
-                                            scroll_active_tab,
-                                        );
-                                        if !matches!(tab_action, TopBarAction::None) {
-                                            action = tab_action;
-                                        }
-                                    }
-                                });
-                            });
-                        let drag_rect = Rect::from_min_max(
-                            Pos2::new(
-                                (tab_scroll.inner_rect.min.x + tab_scroll.content_size.x)
-                                    .min(tab_scroll.inner_rect.max.x),
-                                tab_scroll.inner_rect.min.y,
-                            ),
-                            tab_scroll.inner_rect.max,
-                        );
-                        handle_titlebar_drag(ui, drag_rect, "spacer", is_maximized);
-
-                        if icon_btn(
-                            ui,
-                            Vec2::new(26.0, 24.0),
-                            false,
-                            TEXT_MUTED,
-                            TEXT_PRIMARY,
-                            paint_plus,
-                        )
-                        .on_hover_text("新建标签 (Ctrl+T)")
-                        .clicked()
-                        {
-                            action = TopBarAction::NewTab;
-                        }
-                    },
-                    |ui| {
-                        show_bar_controls(
-                            ui,
-                            is_maximized,
-                            grid_mode,
-                            grid_page,
-                            cmd_panel_open,
-                            config_open,
-                        )
-                    },
-                );
-            if !matches!(controls_action, TopBarAction::None) {
-                *history_open = false;
-                *history_selected = None;
-                action = controls_action;
-            }
-        });
-
-    let bottom_y = bar_resp.response.rect.max.y;
-    ui.painter().line_segment(
-        [
-            Pos2::new(bar_resp.response.rect.min.x, bottom_y),
-            Pos2::new(bar_resp.response.rect.max.x, bottom_y),
-        ],
-        Stroke::new(1.0, BORDER_SUBTLE),
-    );
-
-    if *history_open {
-        if let Some(chosen) = show_suggestions_popup(
-            ui.ctx(),
-            input_rect,
-            saved_connections,
-            history,
-            target_input,
-            &config.connection,
-            history_open,
-            *history_selected,
-            scroll_history_selection,
-        ) {
-            action = chosen;
-            *history_selected = None;
-        }
-    } else if saved_connections.is_empty() {
-        *history_open = false;
-        *history_selected = None;
-    }
-
-    action
-}
-
-fn show_bar_controls(
-    ui: &mut egui::Ui,
-    is_maximized: bool,
-    grid_mode: bool,
-    grid_page: Option<(usize, usize)>,
-    cmd_panel_open: bool,
-    config_open: bool,
-) -> TopBarAction {
-    let mut action = TopBarAction::None;
-    ui.spacing_mut().item_spacing.x = 2.0;
-    show_window_controls_rtl(ui, is_maximized);
-    ui.add_space(4.0);
-    hairline_v(ui, 16.0);
-    ui.add_space(4.0);
-
-    if icon_btn(
-        ui,
-        Vec2::new(26.0, 24.0),
-        config_open,
-        TEXT_MUTED,
-        COLOR_CYAN,
-        paint_sliders,
-    )
-    .on_hover_text("设置 (Ctrl+,)")
-    .clicked()
-    {
-        action = TopBarAction::ToggleSettings;
-    }
-    if icon_btn(
-        ui,
-        Vec2::new(26.0, 24.0),
-        cmd_panel_open,
-        TEXT_MUTED,
-        COLOR_CYAN,
-        paint_sidebar,
-    )
-    .on_hover_text("命令面板 (Ctrl+K)")
-    .clicked()
-    {
-        action = TopBarAction::ToggleCmdPanel;
-    }
-    let grid_tip = if grid_mode {
-        "切回单标签视图 (Alt+G / Ctrl+Shift+G)"
-    } else {
-        "切换网格平铺视图 (Alt+G / Ctrl+Shift+G)"
-    };
-    if icon_btn(
-        ui,
-        Vec2::new(26.0, 24.0),
-        grid_mode,
-        TEXT_MUTED,
-        COLOR_CYAN,
-        paint_grid,
-    )
-    .on_hover_text(grid_tip)
-    .clicked()
-    {
-        action = TopBarAction::ToggleViewMode;
-    }
-    if let Some((cur_page, total_pages)) = grid_page {
-        ui.add_space(2.0);
-        if icon_btn(
-            ui,
-            Vec2::new(18.0, 22.0),
-            false,
-            if cur_page + 1 < total_pages {
-                TEXT_MUTED
-            } else {
-                COLOR_IDLE
-            },
-            TEXT_PRIMARY,
-            paint_chevron_right,
-        )
-        .on_hover_text("下一页")
-        .clicked()
-            && cur_page + 1 < total_pages
-        {
-            action = TopBarAction::StepGridPage(1);
-        }
-        ui.label(
-            RichText::new(format!("{}/{}", cur_page + 1, total_pages))
-                .color(TEXT_MUTED)
-                .monospace()
-                .size(11.0),
-        );
-        if icon_btn(
-            ui,
-            Vec2::new(18.0, 22.0),
-            false,
-            if cur_page > 0 { TEXT_MUTED } else { COLOR_IDLE },
-            TEXT_PRIMARY,
-            paint_chevron_left,
-        )
-        .on_hover_text("上一页")
-        .clicked()
-            && cur_page > 0
-        {
-            action = TopBarAction::StepGridPage(-1);
-        }
-    }
-    action
-}
-
-fn show_tab_pill(
-    ui: &mut egui::Ui,
-    idx: usize,
-    tab: &TabVisual,
-    tab_count: usize,
-    scroll_active_tab: bool,
-) -> TopBarAction {
-    let base_dot = tab_dot_color(&tab.state, tab.has_target);
-    let pulsing = matches!(
-        tab.state,
-        SessionState::Connecting | SessionState::Reconnecting { .. }
-    );
-    let dot_color = if pulsing {
-        let a = (pulse_alpha(ui.ctx(), 1.2) * 255.0) as u8;
-        Color32::from_rgba_unmultiplied(base_dot.r(), base_dot.g(), base_dot.b(), a)
-    } else {
-        base_dot
-    };
-
-    let bg_idx = ui.painter().add(Shape::Noop);
-    let mut action = TopBarAction::None;
-    let mut body_hovered = false;
-    let mut close_hovered = false;
-
-    let frame = Frame::NONE
-        .fill(Color32::TRANSPARENT)
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(8, 4));
-
-    let inner = frame.show(ui, |ui| {
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-
-            let body = ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(dot_rect.center(), 3.2, dot_color);
-                let text_color = if tab.active { TEXT_PRIMARY } else { TEXT_MUTED };
-                let label_width = ui
-                    .fonts_mut(|f| {
-                        f.layout_no_wrap(
-                            tab.label.clone(),
-                            egui::FontId::monospace(12.5),
-                            text_color,
-                        )
-                        .size()
-                        .x
-                    })
-                    .min(136.0);
-                ui.add_sized(
-                    Vec2::new(label_width, 18.0),
-                    egui::Label::new(
-                        RichText::new(&tab.label)
-                            .color(text_color)
-                            .monospace()
-                            .size(12.5),
-                    )
-                    .truncate()
-                    .halign(Align::Min),
-                );
-            });
-            let mut body_resp = ui
-                .interact(
-                    body.response.rect,
-                    Id::new(("takt_tab_body", idx)),
-                    Sense::click(),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand);
-            body_resp = body_resp.on_hover_text(tab.tooltip.as_ref().unwrap_or(&tab.label));
-            body_hovered = body_resp.hovered();
-            if body_resp.middle_clicked() {
-                action = TopBarAction::CloseTab(idx);
-            } else if body_resp.clicked() {
-                action = TopBarAction::SelectTab(idx);
-            }
-            body_resp.context_menu(|ui| {
-                if tab.has_target {
-                    if menu_item(ui, "复制标签", TEXT_PRIMARY, 132.0).clicked() {
-                        action = TopBarAction::DuplicateTab(idx);
-                        ui.close();
-                    }
-                    if menu_item(ui, "保存连接", TEXT_PRIMARY, 132.0).clicked() {
-                        action = TopBarAction::SaveTabConnection(idx);
-                        ui.close();
-                    }
-                    if menu_item(ui, "重新连接", TEXT_PRIMARY, 132.0).clicked() {
-                        action = TopBarAction::ReconnectTab(idx);
-                        ui.close();
-                    }
-                }
-                if menu_item(ui, "清空缓冲", TEXT_PRIMARY, 132.0).clicked() {
-                    action = TopBarAction::ClearTab(idx);
-                    ui.close();
-                }
-                if tab_count > 1 {
-                    ui.separator();
-                    if idx > 0 && menu_item(ui, "左移标签", TEXT_PRIMARY, 132.0).clicked() {
-                        action = TopBarAction::MoveTab(idx, -1);
-                        ui.close();
-                    }
-                    if idx + 1 < tab_count
-                        && menu_item(ui, "右移标签", TEXT_PRIMARY, 132.0).clicked()
-                    {
-                        action = TopBarAction::MoveTab(idx, 1);
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                if tab_count > 1 && menu_item(ui, "关闭其他标签", TEXT_PRIMARY, 132.0).clicked()
-                {
-                    action = TopBarAction::CloseOtherTabs(idx);
-                    ui.close();
-                }
-                if menu_item(ui, "关闭标签", COLOR_ERROR, 132.0).clicked() {
-                    action = TopBarAction::CloseTab(idx);
-                    ui.close();
-                }
-            });
-
-            if !tab.active && (tab.lua_waiting || tab.lua_failed) {
-                let (marker_rect, marker_resp) =
-                    ui.allocate_exact_size(Vec2::new(8.0, 16.0), Sense::hover());
-                let (color, text) = if tab.lua_waiting {
-                    (COLOR_CONNECTING, "脚本等待确认")
-                } else {
-                    (COLOR_ERROR, "脚本执行失败")
-                };
-                ui.painter().circle_filled(marker_rect.center(), 2.5, color);
-                marker_resp.on_hover_text(text);
-            }
-
-            let (close_rect, close_resp) =
-                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-            let close_resp = close_resp
-                .on_hover_text("关闭标签 (Ctrl+W)")
-                .on_hover_cursor(CursorIcon::PointingHand);
-            close_hovered = close_resp.hovered();
-            if close_hovered {
-                ui.painter()
-                    .rect_filled(close_rect, CornerRadius::same(3), DANGER_BG);
-            }
-            let x_color = if close_hovered {
-                COLOR_ERROR
-            } else if tab.active || body_hovered {
-                TEXT_MUTED
-            } else {
-                Color32::from_rgb(0x46, 0x4D, 0x59)
-            };
-            paint_cross(ui.painter(), close_rect.center(), x_color);
-            if close_resp.clicked() || close_resp.middle_clicked() {
-                action = TopBarAction::CloseTab(idx);
-            }
-        });
-    });
-
-    let pill_rect = inner.response.rect;
-    if tab.active && scroll_active_tab {
-        inner.response.scroll_to_me(Some(Align::Center));
-    }
-    let pill_bg = if tab.active {
-        BG_HOVER
-    } else if body_hovered || close_hovered {
-        Color32::from_rgb(0x1E, 0x22, 0x2A)
-    } else {
-        Color32::TRANSPARENT
-    };
-    if pill_bg != Color32::TRANSPARENT {
-        ui.painter().set(
-            bg_idx,
-            Shape::rect_filled(pill_rect, CornerRadius::same(5), pill_bg),
-        );
-    }
-    if tab.active {
-        let accent = match tab.state {
-            SessionState::Error(_) => COLOR_ERROR,
-            SessionState::Connecting | SessionState::Reconnecting { .. } => COLOR_CONNECTING,
-            _ => COLOR_CYAN,
-        };
-        let ind_rect = Rect::from_min_max(
-            Pos2::new(pill_rect.min.x + 8.0, pill_rect.max.y - 2.0),
-            Pos2::new(pill_rect.max.x - 8.0, pill_rect.max.y),
-        );
-        ui.painter()
-            .rect_filled(ind_rect, CornerRadius::same(1), accent);
-    }
-
-    action
-}
-
-pub fn tab_dot_color(state: &SessionState, has_target: bool) -> Color32 {
+pub fn tab_dot_color(state: &SessionState) -> Hsla {
     match state {
-        SessionState::Connected => COLOR_ONLINE,
-        SessionState::Connecting | SessionState::Reconnecting { .. } => COLOR_CONNECTING,
-        SessionState::Error(_) => COLOR_ERROR,
-        SessionState::Disconnected => {
-            if has_target {
-                COLOR_ERROR
-            } else {
-                COLOR_IDLE
-            }
-        }
+        SessionState::Connected => color_online(),
+        SessionState::Connecting | SessionState::Reconnecting { .. } => color_connecting(),
+        SessionState::Error(_) => color_error(),
+        SessionState::Disconnected => color_idle(),
     }
+}
+
+pub fn render_top_bar<F>(
+    state: TopBarRenderState<'_>,
+    on_action: F,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement
+where
+    F: Fn(TopBarAction, &mut Window, &mut App) + Clone + 'static,
+{
+    let theme = cx.theme();
+    let show_prefix = is_short_code_input(state.address_text, &state.config.connection.ip_prefix);
+    let ip_prefix = state.config.connection.ip_prefix.clone();
+
+    let on_connect = on_action.clone();
+    let on_suggest = on_action.clone();
+    let on_new_tab = on_action.clone();
+    let on_grid = on_action.clone();
+    let on_prev = on_action.clone();
+    let on_next = on_action.clone();
+    let on_cmd = on_action.clone();
+    let on_settings = on_action.clone();
+
+    let tab_active_bg = theme.secondary;
+    let tab_hover_bg = theme.accent;
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+    let border = theme.border;
+    let is_maximized = window.is_maximized();
+
+    let tab_elements: Vec<AnyElement> = state
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(idx, tab)| {
+            let dot = tab_dot_color(&tab.state);
+            let active = tab.active;
+            let can_save = tab.can_save;
+            let tip = tab.tooltip.clone();
+            let on_select = on_action.clone();
+            let on_close = on_action.clone();
+            let on_menu = on_action.clone();
+
+            h_flex()
+                .id(("takt-tab", tab.id))
+                .relative()
+                .flex_shrink_0()
+                .h(px(28.0))
+                .max_w(px(176.0))
+                .px(px(10.0))
+                .gap(px(6.0))
+                .rounded(px(6.0))
+                .items_center()
+                .cursor_pointer()
+                .when(active, |el| el.bg(tab_active_bg))
+                .hover(move |s| s.bg(tab_hover_bg))
+                .on_click(move |_, window, cx| {
+                    on_select(TopBarAction::SelectTab(idx), window, cx);
+                })
+                .when_some(tip, |el, text| {
+                    el.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                })
+                .context_menu(move |menu, _, _| {
+                    let cb_save = on_menu.clone();
+                    let cb_dup = on_menu.clone();
+                    let cb_close = on_menu.clone();
+                    let menu = if can_save {
+                        menu.item(
+                            PopupMenuItem::new("保存为连接")
+                                .icon(LucideIcon::Bookmark)
+                                .on_click(move |_, window, cx| {
+                                    cb_save(TopBarAction::SaveTabConnection(idx), window, cx);
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("复制标签")
+                                .icon(LucideIcon::Copy)
+                                .on_click(move |_, window, cx| {
+                                    cb_dup(TopBarAction::DuplicateTab(idx), window, cx);
+                                }),
+                        )
+                        .separator()
+                    } else {
+                        menu
+                    };
+                    menu.item(PopupMenuItem::new("关闭标签").icon(LucideIcon::X).on_click(
+                        move |_, window, cx| {
+                            cb_close(TopBarAction::CloseTab(idx), window, cx);
+                        },
+                    ))
+                })
+                .child(div().size(px(6.0)).rounded_full().bg(dot).flex_shrink_0())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(if active { fg } else { muted })
+                        .truncate()
+                        .child(tab.label.clone()),
+                )
+                .when(tab.lua_waiting || tab.lua_failed, |el| {
+                    let badge_color = if tab.lua_failed {
+                        color_error()
+                    } else {
+                        color_connecting()
+                    };
+                    el.child(
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(badge_color)
+                            .flex_shrink_0(),
+                    )
+                })
+                .child(
+                    div()
+                        .id(("takt-tab-close", tab.id))
+                        .size(px(18.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .text_color(muted)
+                        .hover(move |s| s.text_color(fg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            on_close(TopBarAction::CloseTab(idx), window, cx);
+                        })
+                        .child(Icon::new(LucideIcon::X).with_size(px(12.0))),
+                )
+                .when(active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(px(10.0))
+                            .right(px(10.0))
+                            .h(px(2.0))
+                            .rounded_full()
+                            .bg(color_cyan()),
+                    )
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    let mut addr_input = Input::new(state.address_input).small().suffix(
+        h_flex()
+            .gap(px(2.0))
+            .items_center()
+            .child(
+                Button::new("top-addr-go")
+                    .ghost()
+                    .xsmall()
+                    .icon(LucideIcon::ArrowRight)
+                    .on_click(move |_, window, cx| {
+                        on_connect(TopBarAction::Connect, window, cx);
+                    }),
+            )
+            .child(
+                Button::new("top-addr-suggest")
+                    .ghost()
+                    .xsmall()
+                    .icon(LucideIcon::ChevronDown)
+                    .on_click(move |_, window, cx| {
+                        on_suggest(TopBarAction::ToggleSuggestions, window, cx);
+                    }),
+            ),
+    );
+    if show_prefix && !ip_prefix.is_empty() {
+        addr_input = addr_input.prefix(
+            div()
+                .text_sm()
+                .text_color(muted)
+                .flex_shrink_0()
+                .child(ip_prefix),
+        );
+    }
+
+    h_flex()
+        .id("takt-header")
+        .w_full()
+        .h(px(HEADER_HEIGHT))
+        .pl(px(12.0))
+        .gap(px(10.0))
+        .items_center()
+        .bg(theme.title_bar)
+        .border_b_1()
+        .border_color(border)
+        .flex_shrink_0()
+        // Brand (draggable handle)
+        .child(
+            h_flex()
+                .gap(px(7.0))
+                .items_center()
+                .flex_shrink_0()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag)
+                .child(
+                    div()
+                        .size(px(24.0))
+                        .rounded(px(6.0))
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(LucideIcon::SquareTerminal)
+                                .with_size(px(14.0))
+                                .text_color(color_cyan()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child("Takt"),
+                ),
+        )
+        // Address input (interactive, NOT in WindowControlArea::Drag)
+        .child(div().w(px(280.0)).flex_shrink_0().child(addr_input))
+        // Tabs strip (interactive) + trailing drag spacer
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    h_flex()
+                        .id("takt-tabs-strip")
+                        .overflow_x_scroll()
+                        .max_w_full()
+                        .gap(px(4.0))
+                        .items_center()
+                        .children(tab_elements),
+                )
+                .child(
+                    Button::new("top-new-tab")
+                        .ghost()
+                        .small()
+                        .icon(LucideIcon::Plus)
+                        .tooltip("新建标签 (Ctrl+T)")
+                        .on_click(move |_, window, cx| {
+                            on_new_tab(TopBarAction::NewTab, window, cx);
+                        }),
+                )
+                // Dedicated empty drag zone so window dragging never swallows button clicks
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(24.0))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                ),
+        )
+        // Right tool buttons (interactive, NOT in WindowControlArea::Drag)
+        .child(
+            h_flex()
+                .gap(px(4.0))
+                .items_center()
+                .flex_shrink_0()
+                .when(state.is_grid && state.grid_total_pages > 1, |row| {
+                    row.child(
+                        Button::new("top-grid-prev")
+                            .ghost()
+                            .small()
+                            .icon(LucideIcon::ChevronLeft)
+                            .on_click(move |_, window, cx| {
+                                on_prev(TopBarAction::GridPrevPage, window, cx);
+                            }),
+                    )
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "{}/{}",
+                        state.grid_page + 1,
+                        state.grid_total_pages
+                    )))
+                    .child(
+                        Button::new("top-grid-next")
+                            .ghost()
+                            .small()
+                            .icon(LucideIcon::ChevronRight)
+                            .on_click(move |_, window, cx| {
+                                on_next(TopBarAction::GridNextPage, window, cx);
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("top-toggle-grid")
+                        .ghost()
+                        .small()
+                        .icon(LucideIcon::LayoutGrid)
+                        .tooltip("平铺视图 (Alt+G)")
+                        .when(state.is_grid, |b| b.selected(true).text_color(color_cyan()))
+                        .on_click(move |_, window, cx| {
+                            on_grid(TopBarAction::ToggleViewMode, window, cx);
+                        }),
+                )
+                .child(
+                    Button::new("top-toggle-cmd")
+                        .ghost()
+                        .small()
+                        .icon(LucideIcon::PanelRight)
+                        .tooltip("命令抽屉")
+                        .when(state.cmd_panel_open, |b| {
+                            b.selected(true).text_color(color_cyan())
+                        })
+                        .on_click(move |_, window, cx| {
+                            on_cmd(TopBarAction::ToggleCmdPanel, window, cx);
+                        }),
+                )
+                .child(
+                    Button::new("top-toggle-settings")
+                        .ghost()
+                        .small()
+                        .icon(LucideIcon::SlidersHorizontal)
+                        .tooltip("设置 (Ctrl+,)")
+                        .when(state.settings_open, |b| {
+                            b.selected(true).text_color(color_cyan())
+                        })
+                        .on_click(move |_, window, cx| {
+                            on_settings(TopBarAction::ToggleSettings, window, cx);
+                        }),
+                ),
+        )
+        // Divider between app tools and system window controls
+        .child(div().w(px(1.0)).h(px(16.0)).bg(border).flex_shrink_0())
+        // Native Windows window control areas (preserves Win11 Snap Layouts)
+        .child(
+            h_flex()
+                .h_full()
+                .flex_shrink_0()
+                .items_center()
+                .child(window_ctrl_btn(
+                    "win-ctrl-min",
+                    LucideIcon::Minus,
+                    WindowControlArea::Min,
+                    tab_hover_bg,
+                    fg,
+                    muted,
+                ))
+                .child(window_ctrl_btn(
+                    "win-ctrl-max",
+                    if is_maximized {
+                        LucideIcon::Copy
+                    } else {
+                        LucideIcon::Square
+                    },
+                    WindowControlArea::Max,
+                    tab_hover_bg,
+                    fg,
+                    muted,
+                ))
+                .child(window_ctrl_btn(
+                    "win-ctrl-close",
+                    LucideIcon::X,
+                    WindowControlArea::Close,
+                    rgb(0xC42B1C).into(),
+                    rgb(0xFFFFFF).into(),
+                    muted,
+                )),
+        )
+}
+
+fn window_ctrl_btn(
+    id: &'static str,
+    icon: LucideIcon,
+    area: WindowControlArea,
+    hover_bg: Hsla,
+    hover_fg: Hsla,
+    fg: Hsla,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(42.0))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(fg)
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .window_control_area(area)
+        .child(Icon::new(icon).with_size(px(14.0)))
 }

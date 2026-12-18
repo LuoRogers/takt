@@ -291,7 +291,7 @@ pub(crate) async fn dispatch_zmodem(
     let connected_epoch = w.connected_epoch;
     let tx = w.snapshot_tx.clone();
     let notice = w.last_notice.clone();
-    let throttle_ctx = w.throttle.ctx().clone();
+    let repaint = w.throttle.signal().clone();
 
     let mut on_progress = move |progress: TransferProgress| {
         if tx
@@ -305,7 +305,7 @@ pub(crate) async fn dispatch_zmodem(
             })
             .is_ok()
         {
-            throttle_ctx.request_repaint();
+            repaint.request_repaint();
         }
     };
 

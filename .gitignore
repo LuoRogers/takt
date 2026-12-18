@@ -2,3 +2,5 @@
 config.toml
 connections.toml
 workspace/
+
+/dist

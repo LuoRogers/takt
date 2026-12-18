@@ -1,1471 +1,1671 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Frame, Key, ViewportCommand};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
 
 use crate::commands::{
-    COMMANDS_FILE_NAME, CommandItem, move_command_edge, move_command_step, rename_group,
+    COMMANDS_FILE_NAME, CommandItem, duplicate_command, move_command_edge, move_command_step,
     save as save_commands,
 };
 use crate::config::{
-    AppConfig, CONFIG_FILE_NAME, IP_HISTORY_CSV_PATH, load_ip_history_csv, resolve_target,
-    save as save_config,
+    AppConfig, FirmwareLockInfo, IP_HISTORY_CSV_PATH, load_ip_history_csv, resolve_target,
+    short_code_hint,
 };
 use crate::connections::{
     CONNECTIONS_FILE_NAME, SavedConnection, filter_saved_connections, save as save_connections,
 };
 use crate::lua::runner::{clear_lua_log, lua_log_len, snapshot_lua_log};
-use crate::ssh::session::{ConnectParams, SessionState};
+use crate::ssh::session::{ConnectParams, RepaintSignal, SessionState};
 use crate::ssh::transport::set_repaint_interval_ms;
-use crate::ui::commands::{CmdPanelAction, CmdPanelState, show_cmd_panel};
+use crate::ui::commands::{CmdPanelEvent, CommandPanel};
 use crate::ui::session_actions::{DispatchResult, TabSession, dispatch_command, poll_all_tabs};
-use crate::ui::theme::BG_CANVAS;
-use crate::ui::views::connections::{ConnectionDraft, ConnectionViewOutcome, show_connection_view};
-use crate::ui::views::grid::{GRID_PAGE_SIZE, GridAction, ViewMode, paginate_grid, show_grid_view};
-use crate::ui::views::lua_log::{LuaLogAction, show_lua_log_panel};
-use crate::ui::views::settings::{
-    ConfigDraft, FirmwareLockWatcher, SettingsOutcome, show_settings_view,
+use crate::ui::terminal::{TerminalView, TerminalViewEvent};
+use crate::ui::theme::bg_canvas;
+use crate::ui::views::connections::{
+    ConnectionEditorState, ConnectionUiAction, render_connection_editor,
 };
-use crate::ui::views::welcome::{WelcomeAction, show_welcome_view};
-use crate::ui::window::frame::{handle_window_resize, paint_window_border};
-use crate::ui::window::status_bar::{StatusBarAction, StatusBarState, show_status_bar};
-use crate::ui::window::top_bar::{TabVisual, TopBarAction, TopBarState, show_top_bar};
+use crate::ui::views::grid::{GridAction, ViewMode, paginate_grid, render_grid_view};
+use crate::ui::views::lua_log::{LuaLogAction, render_lua_log_panel};
+use crate::ui::views::settings::{GlobalConfigState, SettingsUiAction, render_settings_view};
+use crate::ui::views::welcome::{WelcomeAction, render_welcome_view};
+use crate::ui::window::address_popup::{
+    filtered_history, render_suggestions_popup, selected_suggestion_action,
+};
+use crate::ui::window::status_bar::{StatusBarAction, StatusBarRenderState, render_status_bar};
+use crate::ui::window::top_bar::{TabVisual, TopBarAction, TopBarRenderState, render_top_bar};
+use crate::zmodem::util::compute_short_sha256;
 
-const TOAST_DURATION: Duration = Duration::from_millis(1500);
+const TOAST_DURATION: Duration = Duration::from_millis(1600);
+
+actions!(
+    takt,
+    [
+        FocusCmdSearch,
+        FocusAddressBar,
+        NewTab,
+        CloseTab,
+        ToggleSettings,
+        ToggleZen,
+        ToggleGrid,
+        ToggleLuaLog,
+    ]
+);
+
+pub fn bind_global_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-k", FocusCmdSearch, None),
+        KeyBinding::new("ctrl-l", FocusAddressBar, None),
+        KeyBinding::new("ctrl-t", NewTab, None),
+        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-,", ToggleSettings, None),
+        KeyBinding::new("f11", ToggleZen, None),
+        KeyBinding::new("alt-g", ToggleGrid, None),
+        KeyBinding::new("ctrl-shift-l", ToggleLuaLog, None),
+    ]);
+}
 
 pub struct TaktApp {
     runtime: tokio::runtime::Handle,
     config: AppConfig,
+    seen_config_rev: u64,
     commands: Vec<CommandItem>,
-    connections: Vec<SavedConnection>,
-    cmd_panel: CmdPanelState,
+    saved_connections: Vec<SavedConnection>,
+    history: Vec<String>,
     tabs: Vec<TabSession>,
     active_tab: usize,
-    target_input: String,
-    history: Vec<String>,
-    history_open: bool,
-    history_selected: Option<usize>,
-    config_open: bool,
-    config_draft: ConfigDraft,
-    connection_draft: Option<ConnectionDraft>,
-    firmware_lock: FirmwareLockWatcher,
+    next_tab_id: u64,
     view_mode: ViewMode,
     grid_page: usize,
     zen_mode: bool,
+    broadcast: bool,
+    cmd_panel_open: bool,
+    settings_open: bool,
+    connection_editor: Option<ConnectionEditorState>,
+    suggestions_open: bool,
+    suggestion_selected: Option<usize>,
+    address_input: Entity<InputState>,
+    cmd_panel: Entity<CommandPanel>,
+    cmd_preview: Option<String>,
+    firmware_lock: Option<FirmwareLockInfo>,
+    global_error: Option<String>,
     toast: Option<(String, Instant)>,
-    local_error: Option<String>,
-    hover_preview: Option<String>,
-    focus_terminal_next: bool,
-    focus_target_input_next: bool,
-    scroll_active_tab_next: bool,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+    _poll_task: Task<()>,
 }
 
 impl TaktApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: tokio::runtime::Handle,
-        ctx: egui::Context,
         config: AppConfig,
         commands: Vec<CommandItem>,
-        connections: Vec<SavedConnection>,
+        saved_connections: Vec<SavedConnection>,
         startup_error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
-        let mut local_error = startup_error;
-        let history = match load_ip_history_csv(Path::new(IP_HISTORY_CSV_PATH)) {
-            Ok(list) => list,
-            Err(err) => {
-                if local_error.is_none() {
-                    local_error = Some(err);
-                }
-                Vec::new()
-            }
-        };
+        let firmware_lock = compute_firmware_lock(&config);
+        GlobalConfigState::init(config.clone(), cx);
 
-        let first_tab = TabSession::new_default(&runtime, ctx.clone(), config.transfer.clone());
-        let config_draft = ConfigDraft::from_config(&config);
+        let history = load_ip_history_csv(Path::new(IP_HISTORY_CSV_PATH)).unwrap_or_default();
+        let focus_handle = cx.focus_handle();
+
+        let hint = short_code_hint(&config.connection.ip_prefix);
+        let address_input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+        let cmd_panel = cx.new(|cx| CommandPanel::new(commands.clone(), window, cx));
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &address_input,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::Focus => {}
+                InputEvent::Change => {
+                    let query = state.read(cx).value().to_string();
+                    if query.trim().is_empty() {
+                        this.suggestions_open = false;
+                        this.suggestion_selected = None;
+                    } else {
+                        this.suggestions_open = true;
+                        this.sync_suggestion_highlight(&query);
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let query = state.read(cx).value().to_string();
+                    let saved = filter_saved_connections(&this.saved_connections, &query);
+                    let recent = filtered_history(&this.history, &query);
+                    if this.suggestions_open
+                        && let Some(act) =
+                            selected_suggestion_action(&saved, &recent, this.suggestion_selected)
+                    {
+                        this.handle_top_bar_action(act, window, cx);
+                    } else {
+                        this.handle_top_bar_action(TopBarAction::Connect, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        ));
+
+        subscriptions.push(
+            cx.subscribe_in(&cmd_panel, window, |this, _, event, window, cx| {
+                this.handle_cmd_panel_event(event.clone(), window, cx);
+            }),
+        );
 
         let mut app = Self {
             runtime,
             config,
+            seen_config_rev: 0,
             commands,
-            connections,
-            cmd_panel: CmdPanelState::default(),
-            tabs: vec![first_tab],
-            active_tab: 0,
-            target_input: String::new(),
+            saved_connections,
             history,
-            history_open: false,
-            history_selected: None,
-            config_open: false,
-            config_draft,
-            connection_draft: None,
-            firmware_lock: FirmwareLockWatcher::default(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_tab_id: 1,
             view_mode: ViewMode::Tabs,
             grid_page: 0,
             zen_mode: false,
+            broadcast: false,
+            cmd_panel_open: true,
+            settings_open: false,
+            connection_editor: None,
+            suggestions_open: false,
+            suggestion_selected: None,
+            address_input,
+            cmd_panel,
+            cmd_preview: None,
+            firmware_lock,
+            global_error: startup_error,
             toast: None,
-            local_error,
-            hover_preview: None,
-            focus_terminal_next: false,
-            focus_target_input_next: true,
-            scroll_active_tab_next: true,
-        };
-        app.firmware_lock
-            .refresh(&app.runtime, &ctx, &app.config.transfer);
-        app
-    }
-
-    fn show_toast(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
-        ctx.request_repaint_after(TOAST_DURATION);
-    }
-
-    fn push_history(&mut self, entry: String) {
-        self.history.retain(|item| item != &entry);
-        self.history.insert(0, entry);
-        if self.history.len() > 24 {
-            self.history.truncate(24);
-        }
-    }
-
-    fn reload_csv_history(&mut self) {
-        match load_ip_history_csv(Path::new(IP_HISTORY_CSV_PATH)) {
-            Ok(csv_list) => {
-                for entry in csv_list.into_iter().rev() {
-                    self.push_history(entry);
-                }
-            }
-            Err(err) => self.local_error = Some(err),
-        }
-    }
-
-    fn connect_target(&mut self, ctx: &egui::Context, raw_input: &str) {
-        let resolved = match resolve_target(
-            raw_input,
-            &self.config.connection.ip_prefix,
-            self.config.connection.default_port,
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                self.local_error = Some(err);
-                self.focus_target_input_next = true;
-                self.focus_terminal_next = false;
-                return;
-            }
+            focus_handle,
+            _subscriptions: subscriptions,
+            _poll_task: Task::ready(()),
         };
 
-        let history_host = if resolved.port == self.config.connection.default_port {
-            resolved.host.clone()
-        } else {
-            format!("{}:{}", resolved.host, resolved.port)
-        };
-        let history_entry = match &resolved.username {
-            Some(user) => format!("{user}@{history_host}"),
-            None => history_host,
-        };
-        self.push_history(history_entry);
+        app.spawn_tab(window, cx);
+        app.focus_address_bar(window, cx);
 
-        let username = resolved
-            .username
-            .unwrap_or_else(|| self.config.connection.username.clone());
-        self.start_connect(
-            ctx,
-            resolved.host,
-            resolved.port,
-            username,
-            self.config.connection.password.clone(),
-            self.config.connection.identity_file.clone(),
-            None,
-        );
-    }
-
-    fn connect_saved(&mut self, ctx: &egui::Context, connection: &SavedConnection) {
-        let host = connection.host.trim().to_string();
-        if host.is_empty() {
-            self.local_error = Some("保存的连接地址为空".to_string());
-            return;
-        }
-        let effective = connection.effective_config(&self.config);
-        if effective.connection.default_port == 0 {
-            self.local_error = Some("端口范围为 1–65535".to_string());
-            return;
-        }
-        self.start_connect(
-            ctx,
-            host,
-            effective.connection.default_port,
-            effective.connection.username,
-            effective.connection.password,
-            effective.connection.identity_file,
-            Some(connection.clone()),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_connect(
-        &mut self,
-        ctx: &egui::Context,
-        host: String,
-        port: u16,
-        username: String,
-        password: String,
-        identity_file: String,
-        saved_connection: Option<SavedConnection>,
-    ) {
-        if !self.tabs[self.active_tab].is_idle() {
-            let (cols, rows) = self.tabs[self.active_tab].terminal.size();
-            let tab = TabSession::new(
-                &self.runtime,
-                ctx.clone(),
-                self.config.transfer.clone(),
-                cols,
-                rows,
-            );
-            self.tabs.push(tab);
-            self.active_tab = self.tabs.len() - 1;
-            self.sync_grid_page_to_active();
-        }
-
-        self.local_error = None;
-        let auto_reconnect = self.config.connection.auto_reconnect;
-        let reconnect_interval_secs = self.config.connection.reconnect_interval_secs;
-        let tab = &mut self.tabs[self.active_tab];
-        let (cols, rows) = tab.terminal.size();
-        tab.host = Some(host.clone());
-        tab.saved_connection = saved_connection;
-
-        if let Err(err) = tab.session.connect(ConnectParams {
-            host,
-            port,
-            username,
-            password,
-            identity_file,
-            cols,
-            rows,
-            auto_reconnect,
-            reconnect_interval_secs,
-        }) {
-            self.local_error = Some(err);
-        } else {
-            self.target_input.clear();
-            self.history_open = false;
-            self.history_selected = None;
-            self.focus_target_input_next = false;
-            self.focus_terminal_next = true;
-        }
-    }
-
-    fn commit_commands(
-        &mut self,
-        ctx: &egui::Context,
-        next: Vec<CommandItem>,
-        toast_msg: &str,
-    ) -> bool {
-        match save_commands(Path::new(COMMANDS_FILE_NAME), &next) {
-            Ok(()) => {
-                self.commands = next;
-                self.local_error = None;
-                self.show_toast(ctx, toast_msg);
-                true
-            }
-            Err(err) => {
-                self.local_error = Some(err);
-                false
-            }
-        }
-    }
-
-    fn commit_connections(
-        &mut self,
-        ctx: &egui::Context,
-        next: Vec<SavedConnection>,
-        toast_msg: &str,
-    ) -> bool {
-        match save_connections(Path::new(CONNECTIONS_FILE_NAME), &next) {
-            Ok(()) => {
-                self.connections = next;
-                self.local_error = None;
-                self.show_toast(ctx, toast_msg);
-                true
-            }
-            Err(err) => {
-                self.local_error = Some(err);
-                false
-            }
-        }
-    }
-
-    fn open_connection_editor(&mut self, ctx: &egui::Context, draft: ConnectionDraft) {
-        self.config_open = false;
-        self.history_open = false;
-        self.history_selected = None;
-        self.connection_draft = Some(draft);
-        self.focus_terminal_next = false;
-        self.focus_target_input_next = false;
-        ctx.request_repaint();
-    }
-
-    fn finish_connection_editor(&mut self, preferred_name: Option<&str>) {
-        self.connection_draft = None;
-        if self.tabs[self.active_tab].is_idle() {
-            let saved_matches = filter_saved_connections(&self.connections, &self.target_input);
-            let selected = if saved_matches.is_empty() {
-                None
-            } else {
-                Some(
-                    preferred_name
-                        .and_then(|name| {
-                            saved_matches.iter().position(|(_, connection)| {
-                                connection.name.trim().eq_ignore_ascii_case(name)
-                            })
-                        })
-                        .unwrap_or(0),
-                )
-            };
-            self.history_open = selected.is_some();
-            self.history_selected = selected;
-        } else {
-            self.target_input.clear();
-            self.history_open = false;
-            self.history_selected = None;
-        }
-        self.focus_main_input();
-    }
-
-    fn focus_main_input(&mut self) {
-        let idle = self.tabs[self.active_tab].is_idle();
-        self.focus_terminal_next = !idle;
-        self.focus_target_input_next = idle;
-    }
-
-    fn add_new_tab(&mut self, ctx: &egui::Context) {
-        let (cols, rows) = self.tabs[self.active_tab].terminal.size();
-        let tab = TabSession::new(
-            &self.runtime,
-            ctx.clone(),
-            self.config.transfer.clone(),
-            cols,
-            rows,
-        );
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
-        self.sync_grid_page_to_active();
-        self.local_error = None;
-        self.config_open = false;
-        self.history_open = false;
-        self.target_input.clear();
-        self.focus_terminal_next = false;
-        self.focus_target_input_next = true;
-    }
-
-    fn sync_grid_page_to_active(&mut self) {
-        self.grid_page = self.active_tab / GRID_PAGE_SIZE;
-        self.scroll_active_tab_next = true;
-    }
-
-    fn toggle_view_mode(&mut self) {
-        self.view_mode = match self.view_mode {
-            ViewMode::Tabs => {
-                self.sync_grid_page_to_active();
-                ViewMode::Grid
-            }
-            ViewMode::Grid => ViewMode::Tabs,
-        };
-        self.history_open = false;
-        self.focus_terminal_next = true;
-    }
-
-    fn close_tab(&mut self, ctx: &egui::Context, idx: usize) {
-        if idx >= self.tabs.len() {
-            return;
-        }
-        let (cols, rows) = self.tabs[idx].terminal.size();
-        let mut removed = self.tabs.remove(idx);
-        if let Some(lua) = removed.lua_run.take() {
-            lua.stop();
-        }
-        removed.session.shutdown();
-
-        if self.tabs.is_empty() {
-            self.tabs.push(TabSession::new(
-                &self.runtime,
-                ctx.clone(),
-                self.config.transfer.clone(),
-                cols,
-                rows,
-            ));
-            self.active_tab = 0;
-        } else if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        } else if idx < self.active_tab {
-            self.active_tab -= 1;
-        }
-        self.sync_grid_page_to_active();
-        self.local_error = None;
-        self.focus_terminal_next = !self.tabs[self.active_tab].is_idle();
-        self.focus_target_input_next = !self.focus_terminal_next;
-    }
-
-    fn close_other_tabs(&mut self, ctx: &egui::Context, keep_idx: usize) {
-        if keep_idx >= self.tabs.len() {
-            return;
-        }
-        for idx in (0..self.tabs.len()).rev() {
-            if idx != keep_idx {
-                self.close_tab(ctx, idx);
-            }
-        }
-    }
-
-    fn duplicate_tab(&mut self, ctx: &egui::Context, idx: usize) {
-        let Some(tab) = self.tabs.get(idx).filter(|tab| tab.host.is_some()) else {
-            return;
-        };
-        let saved_connection = tab.saved_connection.clone();
-        let snapshot = tab.session.snapshot();
-        let target = match (snapshot.username.as_deref(), snapshot.target.as_deref()) {
-            (Some(user), Some(target)) => format!("{user}@{target}"),
-            (_, Some(target)) => target.to_owned(),
-            _ => tab.host.clone().expect("target tab has a host"),
-        };
-        self.add_new_tab(ctx);
-        if let Some(connection) = saved_connection {
-            self.connect_saved(ctx, &connection);
-        } else {
-            self.connect_target(ctx, &target);
-        }
-    }
-
-    fn draft_for_tab_connection(&self, idx: usize) -> Option<ConnectionDraft> {
-        let tab = self.tabs.get(idx)?;
-        let host = tab.host.as_ref()?.trim().to_string();
-        if host.is_empty() {
-            return None;
-        }
-        if let Some(saved) = &tab.saved_connection {
-            if !saved.name.trim().is_empty()
-                && let Some(saved_idx) = self
-                    .connections
-                    .iter()
-                    .position(|item| item.name.trim().eq_ignore_ascii_case(saved.name.trim()))
-            {
-                return Some(ConnectionDraft::from_saved(
-                    saved_idx,
-                    &self.connections[saved_idx],
-                    &self.config.connection,
-                ));
-            }
-            let mut draft = ConnectionDraft::from_saved(0, saved, &self.config.connection);
-            draft.edit_idx = None;
-            return Some(draft);
-        }
-
-        let snapshot = tab.session.snapshot();
-        let mut draft = ConnectionDraft::new(&self.config.connection);
-        draft.host = host;
-        let port = snapshot
-            .target
-            .as_deref()
-            .and_then(|target| target.rsplit_once(':'))
-            .and_then(|(_, port)| port.parse::<u16>().ok());
-        if let Some(port) = port {
-            draft.port_text = port.to_string();
-        }
-        if let Some(user) = snapshot.username.as_deref() {
-            let user = user.trim();
-            if !user.is_empty() {
-                draft.username = user.to_string();
-            }
-        }
-        Some(draft)
-    }
-
-    fn delete_saved_connection(&mut self, ctx: &egui::Context, idx: usize) {
-        let Some(removed) = self.connections.get(idx).cloned() else {
-            return;
-        };
-        let mut next = self.connections.clone();
-        next.remove(idx);
-        if self.commit_connections(ctx, next, "连接已删除") {
-            let query = self.target_input.trim();
-            if !query.is_empty()
-                && (query.eq_ignore_ascii_case(removed.name.trim())
-                    || query.eq_ignore_ascii_case(removed.host.trim()))
-            {
-                self.target_input.clear();
-            }
-            self.history_open = false;
-            self.history_selected = None;
-            self.focus_main_input();
-        }
-    }
-
-    fn move_tab(&mut self, idx: usize, delta: i32) {
-        let target = idx as i32 + delta;
-        if target < 0 || (target as usize) >= self.tabs.len() {
-            return;
-        }
-        let target = target as usize;
-        self.tabs.swap(idx, target);
-        if self.active_tab == idx {
-            self.active_tab = target;
-        } else if self.active_tab == target {
-            self.active_tab = idx;
-        }
-        self.sync_grid_page_to_active();
-    }
-
-    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.connection_draft.is_some() {
-            return;
-        }
-        let mut toggle_zen = false;
-        let mut toggle_grid = false;
-        let mut toggle_settings = false;
-        let mut focus_cmd_search = false;
-        let mut open_term_search = false;
-        let mut focus_addr = false;
-        let mut new_tab = false;
-        let mut cycle_dir: i32 = 0;
-        let mut jump_tab: Option<usize> = None;
-        let mut close_current = false;
-        let overlay_open = self.config_open
-            || self.history_open
-            || self.cmd_panel.editor.is_some()
-            || self.cmd_panel.renaming_group.is_some()
-            || self.tabs[self.active_tab].terminal.is_search_open();
-
-        ctx.input_mut(|i| {
-            if i.consume_key(egui::Modifiers::NONE, Key::F11) {
-                toggle_zen = true;
-            }
-            let alt_g = consume_alt_g_shortcuts(&mut i.events);
-            if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::G) || alt_g {
-                toggle_grid = true;
-            }
-            if i.consume_key(egui::Modifiers::CTRL, Key::Comma) {
-                toggle_settings = true;
-            }
-            if i.consume_key(egui::Modifiers::CTRL, Key::K) {
-                focus_cmd_search = true;
-            }
-            if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::F) {
-                open_term_search = true;
-            }
-            if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::L) {
-                focus_addr = true;
-            }
-            if !overlay_open {
-                if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Tab) {
-                    cycle_dir = -1;
-                } else if i.consume_key(egui::Modifiers::CTRL, Key::Tab) {
-                    cycle_dir = 1;
-                }
-                if i.consume_key(egui::Modifiers::CTRL, Key::W) {
-                    close_current = true;
-                }
-                if i.consume_key(egui::Modifiers::CTRL, Key::T) {
-                    new_tab = true;
-                }
-                let num_keys = [
-                    Key::Num1,
-                    Key::Num2,
-                    Key::Num3,
-                    Key::Num4,
-                    Key::Num5,
-                    Key::Num6,
-                    Key::Num7,
-                    Key::Num8,
-                    Key::Num9,
-                ];
-                for (n, key) in num_keys.into_iter().enumerate() {
-                    if i.consume_key(egui::Modifiers::CTRL, key) {
-                        jump_tab = Some(n);
-                        break;
-                    }
+        app._poll_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let alive = this
+                    .update(cx, |app, cx| {
+                        app.poll_background_state(cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
                 }
             }
         });
 
-        if toggle_zen {
-            self.zen_mode = !self.zen_mode;
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.zen_mode));
-            self.history_open = false;
-            self.config_open = false;
-            self.scroll_active_tab_next = true;
-            self.focus_terminal_next = true;
-        }
-        if toggle_grid {
-            self.config_open = false;
-            self.toggle_view_mode();
-        }
-        if toggle_settings {
-            if self.zen_mode {
-                self.zen_mode = false;
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        app
+    }
+
+    fn poll_background_state(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+
+        // Sync live settings changes from GlobalConfigState
+        let (rev, next_cfg, cfg_err) = {
+            let g = cx.global::<GlobalConfigState>();
+            (g.revision, g.config.clone(), g.last_error.clone())
+        };
+        if rev != self.seen_config_rev {
+            self.seen_config_rev = rev;
+            self.config = next_cfg;
+            if let Some(err) = cfg_err {
+                self.global_error = Some(err);
             }
-            self.config_open = !self.config_open;
-            self.history_open = false;
-            if !self.config_open {
-                self.focus_terminal_next = true;
-            }
+            self.firmware_lock = compute_firmware_lock(&self.config);
+            self.apply_config_to_tabs(cx);
+            self.sync_repaint_interval();
+            changed = true;
         }
-        if focus_cmd_search {
-            if self.zen_mode {
-                self.zen_mode = false;
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-            }
-            self.cmd_panel.open = true;
-            self.config_open = false;
-            self.history_open = false;
-            self.focus_terminal_next = false;
-            self.cmd_panel.focus_search_next = true;
-        }
-        if open_term_search {
-            self.config_open = false;
-            self.history_open = false;
-            self.tabs[self.active_tab].terminal.open_search();
-        }
-        if focus_addr {
-            if self.zen_mode {
-                self.zen_mode = false;
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-            }
-            self.config_open = false;
-            self.focus_terminal_next = false;
-            self.focus_target_input_next = true;
-        }
-        if new_tab {
-            self.add_new_tab(ctx);
-        }
-        if let Some(n) = jump_tab
-            && n < self.tabs.len()
+
+        // Expire toast
+        if let Some((_, at)) = &self.toast
+            && at.elapsed() >= TOAST_DURATION
         {
-            self.active_tab = n;
-            self.sync_grid_page_to_active();
-            self.local_error = None;
-            self.focus_terminal_next = !self.tabs[n].is_idle();
-            self.focus_target_input_next = !self.focus_terminal_next;
+            self.toast = None;
+            changed = true;
         }
-        if cycle_dir != 0 && self.tabs.len() > 1 {
-            let len = self.tabs.len() as i32;
-            self.active_tab = ((self.active_tab as i32 + cycle_dir).rem_euclid(len)) as usize;
-            self.sync_grid_page_to_active();
-            self.local_error = None;
-            self.focus_terminal_next = !self.tabs[self.active_tab].is_idle();
-            self.focus_target_input_next = !self.focus_terminal_next;
+
+        let poll = poll_all_tabs(&mut self.tabs, self.active_tab, &self.runtime, &self.config);
+        if let Some(msg) = poll.toast {
+            self.show_toast(msg);
+            changed = true;
         }
-        if close_current {
-            self.close_tab(ctx, self.active_tab);
+        if poll.history_dirty {
+            if let Ok(list) = load_ip_history_csv(Path::new(IP_HISTORY_CSV_PATH)) {
+                self.history = list;
+            }
+            changed = true;
+        }
+
+        self.sync_cmd_panel_target(cx);
+
+        // Notify UI if any tab has active Lua/transfer or state transitions
+        let active_busy = self.tabs.get(self.active_tab).is_some_and(|t| {
+            t.lua_run.is_some()
+                || t.session.snapshot().transfer.is_some()
+                || !matches!(
+                    t.session.snapshot().state,
+                    SessionState::Connected | SessionState::Disconnected
+                )
+        });
+        if changed || active_busy {
+            cx.notify();
         }
     }
-}
 
-fn consume_alt_g_shortcuts(events: &mut Vec<egui::Event>) -> bool {
-    let mut consumed = false;
-    let mut index = 0;
-    while index < events.len() {
-        let is_alt_g = matches!(
-            &events[index],
-            egui::Event::Key {
-                key: Key::G,
-                pressed: true,
-                modifiers,
-                ..
-            } if modifiers.matches_logically(egui::Modifiers::ALT)
-        );
-        if !is_alt_g {
-            index += 1;
-            continue;
-        }
-
-        events.remove(index);
-        if index < events.len()
-            && matches!(
-                &events[index],
-                egui::Event::Text(text) if text.eq_ignore_ascii_case("g")
-            )
-        {
-            events.remove(index);
-        }
-        consumed = true;
-    }
-    consumed
-}
-
-impl eframe::App for TaktApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        handle_window_resize(&ctx, self.history_open);
-        if let Some(err) = self.firmware_lock.poll() {
-            self.local_error = Some(err);
-        }
-        self.handle_global_shortcuts(&ctx);
-
-        let polled = poll_all_tabs(
-            &mut self.tabs,
-            self.active_tab,
+    fn spawn_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let repaint = RepaintSignal::new();
+        let mut tab = TabSession::new_default(
+            id,
             &self.runtime,
-            &ctx,
-            &self.config,
+            repaint.clone(),
+            self.config.transfer.clone(),
         );
-        if polled.history_dirty {
-            self.reload_csv_history();
-        }
-        if let Some(msg) = polled.toast {
-            self.show_toast(&ctx, msg);
-        }
-        if let Some(err) = polled.error {
-            self.local_error = Some(err);
-        }
+        let term_entity = cx.new(|cx| {
+            TerminalView::new(
+                Arc::clone(&tab.session),
+                repaint,
+                self.config.terminal.clone(),
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(&term_entity, window, |this, _, ev, _, cx| match ev {
+            TerminalViewEvent::Copied => {
+                this.show_toast("Copied".to_string());
+                cx.notify();
+            }
+            TerminalViewEvent::Cleared => {
+                this.show_toast("已清屏".to_string());
+                cx.notify();
+            }
+            TerminalViewEvent::Error(err) => {
+                if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                    tab.last_error = Some(err.clone());
+                } else {
+                    this.global_error = Some(err.clone());
+                }
+                cx.notify();
+            }
+            TerminalViewEvent::Focused => {
+                if this.suggestions_open {
+                    this.suggestions_open = false;
+                    cx.notify();
+                }
+            }
+        });
+        tab.terminal = Some(term_entity);
+        tab.terminal_sub = Some(sub);
+        self.tabs.push(tab);
+        self.tabs.len() - 1
+    }
 
-        if let Some((_, since)) = &self.toast {
-            let elapsed = since.elapsed();
-            if elapsed >= TOAST_DURATION {
-                self.toast = None;
-            } else {
-                ctx.request_repaint_after(TOAST_DURATION - elapsed);
+    fn apply_config_to_tabs(&self, cx: &mut Context<Self>) {
+        let delta = if self.view_mode == ViewMode::Grid {
+            -self.config.grid.compact_font_delta
+        } else {
+            0.0
+        };
+        for tab in &self.tabs {
+            if let Err(err) = tab
+                .session
+                .update_transfer_config(self.config.transfer.clone())
+            {
+                eprintln!("update_transfer_config failed: {err}");
+            }
+            if let Some(tv) = tab.terminal.as_ref() {
+                tv.update(cx, |v, cx| {
+                    v.set_terminal_config(self.config.terminal.clone(), delta);
+                    cx.notify();
+                });
             }
         }
+    }
 
-        let page_info = paginate_grid(self.tabs.len(), self.grid_page);
-        self.grid_page = page_info.page;
-        let grid_interval = (1000 / self.config.grid.refresh_hz.clamp(15, 60)).max(16);
-        let repaint_ms = if self.view_mode == ViewMode::Grid && page_info.visible_count() >= 2 {
-            grid_interval
+    fn sync_repaint_interval(&self) {
+        let ms = if self.view_mode == ViewMode::Grid {
+            (1000 / self.config.grid.refresh_hz.max(10)).max(16)
         } else {
             16
         };
-        set_repaint_interval_ms(repaint_ms);
+        set_repaint_interval_ms(ms);
+    }
 
-        if !self.zen_mode {
-            let tab_visuals: Vec<TabVisual> = self
-                .tabs
-                .iter()
-                .enumerate()
-                .map(|(idx, tab)| {
-                    let snap = tab.session.snapshot();
-                    TabVisual {
-                        label: tab.label(
-                            &self.config.connection.ip_prefix,
-                            self.config.connection.default_port,
-                        ),
-                        tooltip: tab.tooltip(),
-                        state: snap.state,
-                        has_target: tab.host.is_some(),
-                        active: idx == self.active_tab,
-                        lua_waiting: tab
-                            .lua_run
-                            .as_ref()
-                            .is_some_and(|run| run.pending_confirm_message().is_some()),
-                        lua_failed: tab.lua_last_failed,
-                    }
-                })
-                .collect();
-            let grid_page_badge = if self.view_mode == ViewMode::Grid && page_info.total_pages > 1 {
-                Some((page_info.page, page_info.total_pages))
-            } else {
-                None
-            };
-
-            let scroll_active_tab = self.scroll_active_tab_next;
-            self.scroll_active_tab_next = false;
-            let top_action = show_top_bar(
-                ui,
-                TopBarState {
-                    config: &self.config,
-                    target_input: &mut self.target_input,
-                    focus_target_input: &mut self.focus_target_input_next,
-                    history: &self.history,
-                    saved_connections: &self.connections,
-                    tabs: &tab_visuals,
-                    grid_mode: self.view_mode == ViewMode::Grid,
-                    grid_page: grid_page_badge,
-                    cmd_panel_open: self.cmd_panel.open,
-                    config_open: self.config_open,
-                    history_open: &mut self.history_open,
-                    history_selected: &mut self.history_selected,
-                    scroll_active_tab,
-                },
+    fn sync_cmd_panel_target(&self, cx: &mut Context<Self>) {
+        let connected_count = self
+            .tabs
+            .iter()
+            .filter(|t| matches!(t.session.snapshot().state, SessionState::Connected))
+            .count();
+        let (label, can_exec) = if self.broadcast {
+            (
+                format!("群发目标 ({connected_count} 已连接)"),
+                connected_count > 0,
+            )
+        } else if let Some(tab) = self.tabs.get(self.active_tab) {
+            let connected = matches!(tab.session.snapshot().state, SessionState::Connected);
+            let name = tab.label(
+                &self.config.connection.ip_prefix,
+                self.config.connection.default_port,
             );
-            if self.connection_draft.is_none() {
-                match top_action {
-                    TopBarAction::None => {}
-                    TopBarAction::ConnectInput => {
-                        let input = self.target_input.clone();
-                        self.connect_target(&ctx, &input);
-                    }
-                    TopBarAction::ConnectHistory(entry) => self.connect_target(&ctx, &entry),
-                    TopBarAction::ConnectSaved(idx) => {
-                        if let Some(connection) = self.connections.get(idx).cloned() {
-                            self.connect_saved(&ctx, &connection);
-                        }
-                    }
-                    TopBarAction::NewSavedConnection => {
-                        let draft = ConnectionDraft::new(&self.config.connection);
-                        self.open_connection_editor(&ctx, draft);
-                    }
-                    TopBarAction::EditSavedConnection(idx) => {
-                        let draft = self.connections.get(idx).map(|connection| {
-                            ConnectionDraft::from_saved(idx, connection, &self.config.connection)
-                        });
-                        if let Some(draft) = draft {
-                            self.open_connection_editor(&ctx, draft);
-                        }
-                    }
-                    TopBarAction::DeleteSavedConnection(idx) => {
-                        self.delete_saved_connection(&ctx, idx);
-                    }
-                    TopBarAction::SaveAddressAsConnection => {
-                        let raw_input = self.target_input.clone();
-                        match resolve_target(
-                            &raw_input,
-                            &self.config.connection.ip_prefix,
-                            self.config.connection.default_port,
-                        ) {
-                            Ok(_) => {
-                                let draft = ConnectionDraft::from_target_input(
-                                    &raw_input,
-                                    &self.config.connection,
-                                );
-                                self.open_connection_editor(&ctx, draft);
-                            }
-                            Err(err) => {
-                                self.local_error = Some(err);
-                                self.focus_target_input_next = true;
-                                self.focus_terminal_next = false;
-                            }
-                        }
-                    }
-                    TopBarAction::SelectTab(idx) if idx < self.tabs.len() => {
-                        self.active_tab = idx;
-                        self.sync_grid_page_to_active();
-                        self.local_error = None;
-                        self.history_open = false;
-                        self.focus_terminal_next = !self.tabs[idx].is_idle();
-                        self.focus_target_input_next = !self.focus_terminal_next;
-                    }
-                    TopBarAction::SelectTab(_) => {}
-                    TopBarAction::CloseTab(idx) => self.close_tab(&ctx, idx),
-                    TopBarAction::CloseOtherTabs(idx) => self.close_other_tabs(&ctx, idx),
-                    TopBarAction::DuplicateTab(idx) => self.duplicate_tab(&ctx, idx),
-                    TopBarAction::SaveTabConnection(idx) => {
-                        if let Some(draft) = self.draft_for_tab_connection(idx) {
-                            self.open_connection_editor(&ctx, draft);
-                        }
-                    }
-                    TopBarAction::ReconnectTab(idx) if idx < self.tabs.len() => {
-                        self.active_tab = idx;
-                        self.sync_grid_page_to_active();
-                        self.local_error = None;
-                        if let Err(err) = self.tabs[idx].session.reconnect_now() {
-                            self.local_error = Some(err);
-                        } else {
-                            self.focus_terminal_next = true;
-                            self.scroll_active_tab_next = true;
-                        }
-                    }
-                    TopBarAction::ReconnectTab(_) => {}
-                    TopBarAction::ClearTab(idx) if idx < self.tabs.len() => {
-                        let tab = &self.tabs[idx];
-                        tab.terminal.clear_buffer(&tab.session);
-                        self.show_toast(&ctx, "已清空缓冲");
-                    }
-                    TopBarAction::ClearTab(_) => {}
-                    TopBarAction::MoveTab(idx, delta) => self.move_tab(idx, delta),
-                    TopBarAction::NewTab => self.add_new_tab(&ctx),
-                    TopBarAction::ToggleViewMode => self.toggle_view_mode(),
-                    TopBarAction::StepGridPage(delta) => {
-                        let next = (self.grid_page as i32 + delta)
-                            .clamp(0, page_info.total_pages.saturating_sub(1) as i32)
-                            as usize;
-                        if next != self.grid_page {
-                            self.grid_page = next;
-                            let next_page = paginate_grid(self.tabs.len(), self.grid_page);
-                            if self.active_tab < next_page.start || self.active_tab >= next_page.end
-                            {
-                                self.active_tab =
-                                    next_page.start.min(self.tabs.len().saturating_sub(1));
-                            }
-                            self.scroll_active_tab_next = true;
-                            self.focus_terminal_next = true;
-                        }
-                    }
-                    TopBarAction::ToggleCmdPanel => {
-                        self.config_open = false;
-                        self.cmd_panel.open = !self.cmd_panel.open;
-                        self.focus_terminal_next = true;
-                    }
-                    TopBarAction::ToggleSettings => {
-                        self.config_open = !self.config_open;
-                        self.history_open = false;
-                        if !self.config_open {
-                            self.focus_terminal_next = true;
-                        }
-                    }
-                }
+            (
+                if connected {
+                    format!("目标: {name}")
+                } else {
+                    "当前标签未连接".to_string()
+                },
+                connected,
+            )
+        } else {
+            ("未连接".to_string(), false)
+        };
+        self.cmd_panel.update(cx, |panel, cx| {
+            panel.set_target_context(self.broadcast, label, can_exec, cx);
+        });
+    }
+
+    fn show_toast(&mut self, msg: String) {
+        self.toast = Some((msg, Instant::now()));
+    }
+
+    fn focus_address_bar(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.address_input.update(cx, |i, cx| i.focus(window, cx));
+    }
+
+    fn focus_main_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.is_idle() {
+                self.focus_address_bar(window, cx);
+            } else if let Some(tv) = tab.terminal.as_ref() {
+                let handle = tv.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
             }
         }
+    }
 
-        let active = &self.tabs[self.active_tab];
-        let snapshot = active.session.snapshot();
-        let has_target = active.host.is_some();
-        let term_size = active.terminal.size();
-        let zoom_pct = active.terminal.zoom_pct();
-        let is_logging = active.session.is_logging();
-        let lua_state = active.lua_run.as_ref().and_then(|r| r.ui_state());
-        let pending_confirm = active
-            .lua_run
-            .as_ref()
-            .and_then(|r| r.pending_confirm_message());
-        let lua_running = lua_state.is_some();
-        let lua_has_logs = lua_log_len(&active.lua_log) > 0;
-        let lua_failed = active.lua_last_failed;
-        let lua_stopped = active.lua_last_stopped;
-        let lua_log_open = active.lua_log_open;
-        let lua_script_name = active.lua_last_script.clone();
-        let effective_err = self.local_error.as_deref().or(active.last_error.as_deref());
-        let toast_str = self.toast.as_ref().map(|(m, _)| m.as_str());
+    fn sync_suggestion_highlight(&mut self, query: &str) {
+        let saved = filter_saved_connections(&self.saved_connections, query);
+        let recent = filtered_history(&self.history, query);
+        if !query.trim().is_empty() && !saved.is_empty() {
+            self.suggestion_selected = Some(0);
+        } else if saved.is_empty() && recent.is_empty() {
+            self.suggestion_selected = None;
+        } else if let Some(sel) = self.suggestion_selected
+            && sel >= saved.len() + recent.len()
+        {
+            self.suggestion_selected = None;
+        }
+    }
 
-        match show_status_bar(
-            ui,
-            StatusBarState {
-                snapshot: &snapshot,
-                has_target,
-                term_size,
-                zoom_pct,
-                is_logging,
-                zen_mode: self.zen_mode,
-                broadcast: self.cmd_panel.broadcast,
-                firmware_lock: self.firmware_lock.info(),
-                lua_running,
-                lua_waiting: pending_confirm.is_some(),
-                lua_has_logs,
-                lua_failed,
-                lua_stopped,
-                lua_log_open,
-                hover_preview: self.hover_preview.as_deref(),
-                local_error: effective_err,
-                toast: toast_str,
-            },
+    fn start_connect_raw(
+        &mut self,
+        raw_input: &str,
+        saved: Option<SavedConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let base_cfg = match &saved {
+            Some(s) => s.effective_config(&self.config),
+            None => self.config.clone(),
+        };
+        let resolved = match resolve_target(
+            raw_input,
+            &base_cfg.connection.ip_prefix,
+            base_cfg.connection.default_port,
         ) {
-            StatusBarAction::None => {}
-            StatusBarAction::DismissError => {
-                self.local_error = None;
-                self.tabs[self.active_tab].last_error = None;
+            Ok(r) => r,
+            Err(err) => {
+                self.global_error = Some(err);
+                cx.notify();
+                return;
             }
-            StatusBarAction::CopyStatus(text) => {
-                match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
-                    Ok(()) => self.show_toast(&ctx, "已复制"),
-                    Err(err) => self.local_error = Some(format!("剪贴板写入失败: {err}")),
-                }
-            }
-            StatusBarAction::Reconnect => {
-                self.local_error = None;
-                if let Err(err) = self.tabs[self.active_tab].session.reconnect_now() {
-                    self.local_error = Some(err);
+        };
+
+        let target_idx = if self.tabs.get(self.active_tab).is_some_and(|t| t.is_idle()) {
+            self.active_tab
+        } else {
+            let idx = self.spawn_tab(window, cx);
+            self.active_tab = idx;
+            idx
+        };
+
+        let (cols, rows) = self.tabs[target_idx]
+            .terminal
+            .as_ref()
+            .map_or((100, 30), |tv| tv.read(cx).current_size());
+        let username = resolved
+            .username
+            .clone()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| base_cfg.connection.username.clone());
+
+        let params = ConnectParams {
+            host: resolved.host.clone(),
+            port: resolved.port,
+            username: username.clone(),
+            password: base_cfg.connection.password.clone(),
+            identity_file: base_cfg.connection.identity_file.clone(),
+            cols,
+            rows,
+            auto_reconnect: base_cfg.connection.auto_reconnect,
+            reconnect_interval_secs: base_cfg.connection.reconnect_interval_secs,
+        };
+
+        let tab = &mut self.tabs[target_idx];
+        tab.host = Some(resolved.host.clone());
+        tab.saved_connection = saved;
+        tab.last_error = None;
+        tab.last_connected_epoch = 0;
+
+        if let Err(err) = tab.session.connect(params) {
+            tab.last_error = Some(err);
+        } else {
+            let hist_entry = if let Some(u) = &resolved.username
+                && !u.is_empty()
+            {
+                if resolved.port != self.config.connection.default_port {
+                    format!("{u}@{}:{}", resolved.host, resolved.port)
                 } else {
-                    self.focus_terminal_next = true;
+                    format!("{u}@{}", resolved.host)
+                }
+            } else if resolved.port != self.config.connection.default_port {
+                format!("{}:{}", resolved.host, resolved.port)
+            } else {
+                resolved.host.clone()
+            };
+            self.history.retain(|h| h != &hist_entry);
+            self.history.insert(0, hist_entry);
+        }
+
+        self.suggestions_open = false;
+        self.suggestion_selected = None;
+        self.settings_open = false;
+        self.connection_editor = None;
+        self.global_error = None;
+        self.address_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+        });
+        if let Some(tv) = self.tabs[target_idx].terminal.as_ref() {
+            let handle = tv.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_tab_at(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.suggestions_open = false;
+        self.suggestion_selected = None;
+        if self.tabs.len() == 1 {
+            let new_idx = self.spawn_tab(window, cx);
+            self.tabs.remove(0);
+            self.active_tab = new_idx.saturating_sub(1);
+            self.focus_address_bar(window, cx);
+        } else {
+            self.tabs.remove(idx);
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            self.focus_main_input(window, cx);
+        }
+        let page_info = paginate_grid(self.tabs.len(), self.grid_page);
+        self.grid_page = page_info.page;
+        cx.notify();
+    }
+
+    fn delete_saved_connection(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.saved_connections.len() {
+            return;
+        }
+        let mut next = self.saved_connections.clone();
+        let removed = next.remove(idx);
+        match save_connections(Path::new(CONNECTIONS_FILE_NAME), &next) {
+            Ok(()) => {
+                self.saved_connections = next;
+                self.show_toast(format!("已删除连接 {}", removed.name));
+            }
+            Err(err) => {
+                self.global_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_top_bar_action(
+        &mut self,
+        action: TopBarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TopBarAction::Connect => {
+                let raw = self.address_input.read(cx).value().trim().to_string();
+                if !raw.is_empty() {
+                    self.start_connect_raw(&raw, None, window, cx);
                 }
             }
-            StatusBarAction::Disconnect => {
-                self.local_error = None;
-                if let Err(err) = self.tabs[self.active_tab].session.disconnect() {
-                    self.local_error = Some(err);
+            TopBarAction::ConnectHistory(entry) => {
+                self.start_connect_raw(&entry, None, window, cx);
+            }
+            TopBarAction::ConnectSaved(idx) => {
+                if let Some(conn) = self.saved_connections.get(idx).cloned() {
+                    let host = conn.host.clone();
+                    self.start_connect_raw(&host, Some(conn), window, cx);
                 }
             }
+            TopBarAction::NewSavedConnection => {
+                self.suggestions_open = false;
+                self.settings_open = false;
+                self.connection_editor = Some(ConnectionEditorState::new_blank(
+                    &self.config.connection,
+                    None,
+                    None,
+                    None,
+                    window,
+                    cx,
+                ));
+                cx.notify();
+            }
+            TopBarAction::EditSavedConnection(idx) => {
+                if let Some(conn) = self.saved_connections.get(idx).cloned() {
+                    self.suggestions_open = false;
+                    self.settings_open = false;
+                    self.connection_editor = Some(ConnectionEditorState::from_saved(
+                        idx,
+                        &conn,
+                        &self.config.connection,
+                        window,
+                        cx,
+                    ));
+                    cx.notify();
+                }
+            }
+            TopBarAction::DeleteSavedConnection(idx) => {
+                self.delete_saved_connection(idx, cx);
+            }
+            TopBarAction::SaveAddressAsConnection => {
+                let raw = self.address_input.read(cx).value().trim().to_string();
+                let (host, port, user) = match resolve_target(
+                    &raw,
+                    &self.config.connection.ip_prefix,
+                    self.config.connection.default_port,
+                ) {
+                    Ok(r) => (Some(r.host), Some(r.port), r.username),
+                    Err(_) => (Some(raw), None, None),
+                };
+                self.suggestions_open = false;
+                self.settings_open = false;
+                self.connection_editor = Some(ConnectionEditorState::new_blank(
+                    &self.config.connection,
+                    host.as_deref(),
+                    port,
+                    user.as_deref(),
+                    window,
+                    cx,
+                ));
+                cx.notify();
+            }
+            TopBarAction::SaveTabConnection(idx) => {
+                if let Some(tab) = self.tabs.get(idx) {
+                    if let Some(saved) = &tab.saved_connection
+                        && let Some(pos) = self
+                            .saved_connections
+                            .iter()
+                            .position(|c| c.name == saved.name)
+                    {
+                        self.handle_top_bar_action(
+                            TopBarAction::EditSavedConnection(pos),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    let snap = tab.session.snapshot();
+                    let host = tab.host.clone();
+                    let port = snap
+                        .target
+                        .as_deref()
+                        .and_then(|t| t.rsplit_once(':'))
+                        .and_then(|(_, p)| p.parse::<u16>().ok());
+                    let user = snap.username.clone();
+                    self.suggestions_open = false;
+                    self.settings_open = false;
+                    self.connection_editor = Some(ConnectionEditorState::new_blank(
+                        &self.config.connection,
+                        host.as_deref(),
+                        port,
+                        user.as_deref(),
+                        window,
+                        cx,
+                    ));
+                    cx.notify();
+                }
+            }
+            TopBarAction::DuplicateTab(idx) => {
+                if let Some(tab) = self.tabs.get(idx) {
+                    let host = tab.host.clone();
+                    let saved = tab.saved_connection.clone();
+                    if let Some(host) = host {
+                        let new_idx = self.spawn_tab(window, cx);
+                        self.active_tab = new_idx;
+                        self.start_connect_raw(&host, saved, window, cx);
+                    }
+                }
+            }
+            TopBarAction::ToggleSuggestions => {
+                self.suggestions_open = !self.suggestions_open;
+                if self.suggestions_open {
+                    let q = self.address_input.read(cx).value().to_string();
+                    self.sync_suggestion_highlight(&q);
+                }
+                cx.notify();
+            }
+            TopBarAction::SelectTab(idx) => {
+                if idx < self.tabs.len() {
+                    self.active_tab = idx;
+                    self.settings_open = false;
+                    self.connection_editor = None;
+                    self.suggestions_open = false;
+                    self.focus_main_input(window, cx);
+                    cx.notify();
+                }
+            }
+            TopBarAction::CloseTab(idx) => {
+                self.close_tab_at(idx, window, cx);
+            }
+            TopBarAction::NewTab => {
+                let idx = self.spawn_tab(window, cx);
+                self.active_tab = idx;
+                self.settings_open = false;
+                self.connection_editor = None;
+                self.suggestions_open = false;
+                self.suggestion_selected = None;
+                self.focus_address_bar(window, cx);
+                cx.notify();
+            }
+            TopBarAction::ToggleViewMode => {
+                self.view_mode = match self.view_mode {
+                    ViewMode::Tabs => ViewMode::Grid,
+                    ViewMode::Grid => ViewMode::Tabs,
+                };
+                self.apply_config_to_tabs(cx);
+                self.sync_repaint_interval();
+                cx.notify();
+            }
+            TopBarAction::GridPrevPage => {
+                self.grid_page = self.grid_page.saturating_sub(1);
+                cx.notify();
+            }
+            TopBarAction::GridNextPage => {
+                let page_info = paginate_grid(self.tabs.len(), self.grid_page + 1);
+                self.grid_page = page_info.page;
+                cx.notify();
+            }
+            TopBarAction::ToggleBroadcast => {
+                self.broadcast = !self.broadcast;
+                self.sync_cmd_panel_target(cx);
+                cx.notify();
+            }
+            TopBarAction::ToggleCmdPanel => {
+                self.cmd_panel_open = !self.cmd_panel_open;
+                cx.notify();
+            }
+            TopBarAction::ToggleSettings => {
+                self.settings_open = !self.settings_open;
+                if self.settings_open {
+                    self.connection_editor = None;
+                    self.suggestions_open = false;
+                } else {
+                    self.focus_main_input(window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_status_bar_action(
+        &mut self,
+        action: StatusBarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
             StatusBarAction::StopActive => {
-                if let Err(err) = self.tabs[self.active_tab].stop_active() {
-                    self.local_error = Some(err);
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    match tab.stop_active() {
+                        Ok(()) => self.show_toast("已急停".to_string()),
+                        Err(err) => tab.last_error = Some(err),
+                    }
+                    cx.notify();
                 }
             }
             StatusBarAction::ToggleLuaLog => {
-                let tab = &mut self.tabs[self.active_tab];
-                tab.lua_log_open = !tab.lua_log_open;
-                if !tab.lua_log_open {
-                    self.focus_terminal_next = true;
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.lua_log_open = !tab.lua_log_open;
+                    cx.notify();
                 }
             }
             StatusBarAction::ToggleLogging => {
-                let tab = &self.tabs[self.active_tab];
-                match tab.session.toggle_logging(tab.host.as_deref()) {
-                    Ok(Some(path)) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("session.log");
-                        self.show_toast(&ctx, format!("开始录制: {name}"));
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    let host = tab.host.clone();
+                    match tab.session.toggle_logging(host.as_deref()) {
+                        Ok(Some(path)) => {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("session.log");
+                            self.show_toast(format!("开始录制 {name}"));
+                        }
+                        Ok(None) => self.show_toast("已停止录制".to_string()),
+                        Err(err) => tab.last_error = Some(err),
                     }
-                    Ok(None) => self.show_toast(&ctx, "已停止录制"),
-                    Err(err) => self.local_error = Some(err),
+                    cx.notify();
                 }
             }
-            StatusBarAction::ResetZoom => {
-                self.tabs[self.active_tab].terminal.reset_zoom();
-                self.focus_terminal_next = true;
+            StatusBarAction::ReconnectNow => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    if let Err(err) = tab.session.reconnect_now() {
+                        tab.last_error = Some(err);
+                    }
+                    self.focus_main_input(window, cx);
+                    cx.notify();
+                }
             }
-            StatusBarAction::ExitZen => {
-                self.zen_mode = false;
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-                self.scroll_active_tab_next = true;
-                self.focus_terminal_next = true;
+            StatusBarAction::DisconnectNow => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    if let Err(err) = tab.session.disconnect() {
+                        tab.last_error = Some(err);
+                    }
+                    cx.notify();
+                }
             }
-        }
-
-        let running_lua_path = self.tabs[self.active_tab]
-            .lua_run
-            .as_ref()
-            .map(|r| r.script_path().clone());
-        let new_hover_preview = if !self.zen_mode
-            && !self.config_open
-            && self.connection_draft.is_none()
-            && self.cmd_panel.open
-        {
-            let connected_targets: Vec<String> = self
-                .tabs
-                .iter()
-                .filter_map(|tab| {
-                    let snap = tab.session.snapshot();
-                    (snap.state == SessionState::Connected)
-                        .then_some(snap.target)
-                        .flatten()
-                })
-                .collect();
-            let current_target = (snapshot.state == SessionState::Connected)
-                .then_some(snapshot.target.as_deref())
-                .flatten();
-            let cmd_out = show_cmd_panel(
-                ui,
-                &self.commands,
-                &mut self.cmd_panel,
-                running_lua_path.as_deref(),
-                current_target,
-                &connected_targets,
-            );
-            match cmd_out.action {
-                CmdPanelAction::None => {}
-                CmdPanelAction::Execute(idx) => {
-                    if let Some(item) = self.commands.get(idx).cloned() {
-                        match dispatch_command(
-                            &mut self.tabs,
-                            self.active_tab,
-                            &item,
-                            self.cmd_panel.broadcast,
-                            &self.runtime,
-                            &ctx,
-                            &self.config,
-                        ) {
-                            DispatchResult::Ok => self.local_error = None,
-                            DispatchResult::Toast(m) => {
-                                self.local_error = None;
-                                self.show_toast(&ctx, m);
-                            }
-                            DispatchResult::Error(err) => self.local_error = Some(err),
-                        }
-                        self.focus_main_input();
-                    }
+            StatusBarAction::DismissError => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab)
+                    && tab.last_error.is_some()
+                {
+                    tab.last_error = None;
+                } else {
+                    self.global_error = None;
                 }
-                CmdPanelAction::TogglePin(idx) => {
-                    if idx < self.commands.len() {
-                        let mut next = self.commands.clone();
-                        next[idx].pinned = !next[idx].pinned;
-                        let pinned = next[idx].pinned;
-                        if self.commit_commands(&ctx, next, "已保存")
-                            && let Some(draft) = self.cmd_panel.editor.as_mut()
-                            && draft.edit_idx == Some(idx)
-                        {
-                            draft.pinned = pinned;
-                        }
-                    }
-                }
-                CmdPanelAction::Upsert(edit_idx, item) => {
-                    let mut next = self.commands.clone();
-                    let valid = match edit_idx {
-                        Some(idx) if idx < next.len() => {
-                            next[idx] = item;
-                            true
-                        }
-                        Some(_) => false,
-                        None => {
-                            next.push(item);
-                            true
-                        }
-                    };
-                    if !valid {
-                        self.local_error = Some("命令已不存在，无法保存".to_string());
-                    } else if self.commit_commands(&ctx, next, "已保存") {
-                        self.cmd_panel.editor = None;
-                        self.focus_main_input();
-                    }
-                }
-                CmdPanelAction::Delete(idx) => {
-                    if idx < self.commands.len() {
-                        let mut next = self.commands.clone();
-                        next.remove(idx);
-                        if self.commit_commands(&ctx, next, "已删除") {
-                            self.cmd_panel.editor = None;
-                            self.focus_main_input();
-                        }
-                    }
-                }
-                CmdPanelAction::MoveStep { idx, group, delta } => {
-                    let mut next = self.commands.clone();
-                    if move_command_step(&mut next, idx, group.as_deref(), delta) {
-                        self.commit_commands(&ctx, next, "已调整顺序");
-                    }
-                }
-                CmdPanelAction::MoveEdge { idx, group, to_top } => {
-                    let mut next = self.commands.clone();
-                    if move_command_edge(&mut next, idx, group.as_deref(), to_top) {
-                        self.commit_commands(&ctx, next, "已调整顺序");
-                    }
-                }
-                CmdPanelAction::RenameGroup { old_name, new_name } => {
-                    let mut next = self.commands.clone();
-                    let n = rename_group(&mut next, &old_name, &new_name);
-                    if n > 0 {
-                        let new_name = new_name.trim().to_string();
-                        if self.commit_commands(&ctx, next, &format!("已重命名分组 ({n})")) {
-                            if let Some(draft) = self.cmd_panel.editor.as_mut()
-                                && draft.group == old_name
-                            {
-                                draft.group = new_name;
-                            }
-                        } else if self.cmd_panel.selected_group.as_deref()
-                            == Some(new_name.as_str())
-                        {
-                            self.cmd_panel.selected_group = Some(old_name);
-                        }
-                    }
-                }
-                CmdPanelAction::NoConnection => {
-                    let msg = if self.cmd_panel.broadcast {
-                        "当前无已连接会话"
-                    } else {
-                        "当前标签未连接"
-                    };
-                    self.show_toast(&ctx, msg);
-                }
-                CmdPanelAction::ReturnFocusToTerminal => self.focus_main_input(),
+                cx.notify();
             }
-            if cmd_out.return_focus_terminal {
-                self.focus_main_input();
-            }
-            cmd_out.hover_preview
-        } else {
-            None
-        };
-        if new_hover_preview != self.hover_preview {
-            self.hover_preview = new_hover_preview;
-            ctx.request_repaint();
-        }
-
-        let show_lua_panel = !self.config_open
-            && self.connection_draft.is_none()
-            && self.tabs[self.active_tab].lua_log_open;
-        if show_lua_panel {
-            let entries = snapshot_lua_log(&self.tabs[self.active_tab].lua_log);
-            match show_lua_log_panel(
-                ui,
-                egui::Id::new((
-                    "lua_log",
-                    Arc::as_ptr(&self.tabs[self.active_tab].lua_log) as usize,
-                )),
-                lua_script_name.as_deref(),
-                lua_state.as_ref(),
-                lua_failed,
-                lua_stopped,
-                pending_confirm.as_deref(),
-                &entries,
-            ) {
-                LuaLogAction::None => {}
-                LuaLogAction::Stop => {
-                    if let Err(err) = self.tabs[self.active_tab].stop_active() {
-                        self.local_error = Some(err);
-                    }
-                }
-                LuaLogAction::ConfirmYes => {
-                    if let Some(lua) = &self.tabs[self.active_tab].lua_run {
-                        lua.answer_confirm(true);
-                    }
-                }
-                LuaLogAction::ConfirmNo => {
-                    if let Some(lua) = &self.tabs[self.active_tab].lua_run {
-                        lua.answer_confirm(false);
-                    }
-                }
-                LuaLogAction::CopyAll => {
-                    let text: String = entries
-                        .iter()
-                        .map(|e| format!("[{}] {}", e.time, e.text))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
-                        Ok(()) => self.show_toast(&ctx, "已复制 Lua 日志"),
-                        Err(err) => self.local_error = Some(format!("剪贴板写入失败: {err}")),
-                    }
-                }
-                LuaLogAction::Clear => {
-                    clear_lua_log(&self.tabs[self.active_tab].lua_log);
-                    self.tabs[self.active_tab].lua_last_failed = false;
-                    self.tabs[self.active_tab].lua_last_stopped = false;
-                }
-                LuaLogAction::Close => {
-                    self.tabs[self.active_tab].lua_log_open = false;
-                    self.focus_terminal_next = true;
-                }
+            StatusBarAction::CopyStatus(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.show_toast("Copied".to_string());
+                cx.notify();
             }
         }
+    }
 
-        let mut welcome_action = WelcomeAction::None;
-        let mut grid_action = GridAction::None;
-        let mut settings_outcome = SettingsOutcome::None;
-        let mut connection_outcome = ConnectionViewOutcome::None;
-        let grid_page_now = paginate_grid(self.tabs.len(), self.grid_page);
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG_CANVAS))
-            .show(ui, |ui| {
-                if let Some(draft) = self.connection_draft.as_mut() {
-                    connection_outcome =
-                        show_connection_view(ui, draft, &self.config.connection, &self.connections);
-                    return;
-                }
-                if self.config_open {
-                    settings_outcome = show_settings_view(
-                        ui,
-                        &mut self.config_draft,
-                        &self.config,
-                        self.firmware_lock.info(),
-                    );
-                    return;
-                }
-                if self.view_mode == ViewMode::Grid {
-                    let focus_now = self.focus_terminal_next;
-                    self.focus_terminal_next = false;
-                    let out = show_grid_view(
-                        ui,
+    fn handle_cmd_panel_event(
+        &mut self,
+        event: CmdPanelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            CmdPanelEvent::Execute(idx) => {
+                if let Some(item) = self.commands.get(idx).cloned() {
+                    match dispatch_command(
                         &mut self.tabs,
                         self.active_tab,
-                        grid_page_now,
-                        &self.config.connection.ip_prefix,
-                        self.config.connection.default_port,
-                        &self.config.terminal,
-                        &self.config.grid,
-                        self.cmd_panel.broadcast,
-                        focus_now,
-                    );
-                    if out.copied {
-                        self.show_toast(&ctx, "已复制");
-                    } else if out.cleared {
-                        self.show_toast(&ctx, "已清空缓冲");
-                    }
-                    if let Some(err) = out.error {
-                        self.local_error = Some(err);
-                    }
-                    grid_action = out.action;
-                    return;
-                }
-                if self.tabs[self.active_tab].is_idle() {
-                    welcome_action =
-                        show_welcome_view(ui, &self.config, &self.history, &self.connections);
-                    return;
-                }
-                let focus_now = self.focus_terminal_next;
-                self.focus_terminal_next = false;
-                let tab = &mut self.tabs[self.active_tab];
-                let outcome = tab
-                    .terminal
-                    .show(ui, &tab.session, focus_now, &self.config.terminal);
-                if outcome.copied {
-                    self.show_toast(&ctx, "已复制");
-                } else if outcome.cleared {
-                    self.show_toast(&ctx, "已清空缓冲");
-                }
-                if let Some(err) = outcome.error {
-                    self.local_error = Some(err);
-                }
-            });
-        match connection_outcome {
-            ConnectionViewOutcome::None => {}
-            ConnectionViewOutcome::Save(edit_idx, connection) => {
-                let saved_name = connection.name.clone();
-                let mut next = self.connections.clone();
-                let valid = match edit_idx {
-                    Some(idx) if idx < next.len() => {
-                        next[idx] = connection;
-                        true
-                    }
-                    Some(_) => false,
-                    None => {
-                        next.push(connection);
-                        true
-                    }
-                };
-                if !valid {
-                    self.local_error = Some("连接已不存在，无法保存".to_string());
-                } else if self.commit_connections(&ctx, next, "连接已保存") {
-                    if self.tabs[self.active_tab].is_idle() {
-                        self.target_input = saved_name.clone();
-                    }
-                    self.finish_connection_editor(Some(&saved_name));
-                }
-            }
-            ConnectionViewOutcome::Delete(idx) => {
-                if idx < self.connections.len() {
-                    let mut next = self.connections.clone();
-                    next.remove(idx);
-                    if self.commit_connections(&ctx, next, "连接已删除") {
-                        self.target_input.clear();
-                        self.finish_connection_editor(None);
-                    }
-                }
-            }
-            ConnectionViewOutcome::Cancel => {
-                self.finish_connection_editor(None);
-            }
-        }
-        match settings_outcome {
-            SettingsOutcome::None => {}
-            SettingsOutcome::Close => {
-                self.config_open = false;
-                self.focus_terminal_next = true;
-            }
-            SettingsOutcome::Save(new_cfg) => {
-                let new_cfg = *new_cfg;
-                if let Err(err) = save_config(Path::new(CONFIG_FILE_NAME), &new_cfg) {
-                    self.local_error = Some(err);
-                    paint_window_border(&ctx);
-                    return;
-                }
-                let transfer_changed = new_cfg.transfer != self.config.transfer;
-                self.config = new_cfg;
-                let section = self.config_draft.section;
-                self.config_draft = ConfigDraft::from_config(&self.config);
-                self.config_draft.section = section;
-                self.config_open = false;
-                let mut session_err: Option<String> = None;
-                if transfer_changed {
-                    for tab in &self.tabs {
-                        if let Err(err) = tab
-                            .session
-                            .update_transfer_config(self.config.transfer.clone())
-                            && session_err.is_none()
-                        {
-                            session_err = Some(err);
+                        &item,
+                        self.broadcast,
+                        &self.runtime,
+                        &self.config,
+                    ) {
+                        DispatchResult::Ok => {}
+                        DispatchResult::Toast(msg) => self.show_toast(msg),
+                        DispatchResult::Error(err) => {
+                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                tab.last_error = Some(err);
+                            } else {
+                                self.global_error = Some(err);
+                            }
                         }
                     }
-                    self.firmware_lock
-                        .refresh(&self.runtime, &ctx, &self.config.transfer);
+                    cx.notify();
                 }
-                match session_err {
-                    None => {
-                        self.local_error = None;
-                        self.show_toast(&ctx, "配置已保存");
+            }
+            CmdPanelEvent::NoConnection => {
+                self.show_toast("当前无已连接会话".to_string());
+                cx.notify();
+            }
+            CmdPanelEvent::ToggleBroadcast => {
+                self.handle_top_bar_action(TopBarAction::ToggleBroadcast, window, cx);
+            }
+            CmdPanelEvent::SaveCommand { edit_idx, item } => {
+                let mut next = self.commands.clone();
+                if let Some(i) = edit_idx {
+                    if i < next.len() {
+                        next[i] = item;
                     }
-                    Some(err) => {
-                        self.local_error = Some(format!("配置已保存，但会话同步失败: {err}"));
+                } else {
+                    next.push(item);
+                }
+                match save_commands(Path::new(COMMANDS_FILE_NAME), &next) {
+                    Ok(()) => {
+                        self.commands = next.clone();
+                        self.cmd_panel.update(cx, |p, cx| {
+                            p.set_commands(next, cx);
+                            p.close_editor_after_save(cx);
+                        });
+                        self.show_toast("命令已保存".to_string());
+                        self.focus_main_input(window, cx);
+                    }
+                    Err(err) => {
+                        self.cmd_panel.update(cx, |p, cx| {
+                            p.set_editor_error(err, cx);
+                        });
                     }
                 }
-                self.focus_terminal_next = true;
+                cx.notify();
+            }
+            CmdPanelEvent::DeleteCommand(idx) => {
+                if idx < self.commands.len() {
+                    let mut next = self.commands.clone();
+                    next.remove(idx);
+                    match save_commands(Path::new(COMMANDS_FILE_NAME), &next) {
+                        Ok(()) => {
+                            self.commands = next.clone();
+                            self.cmd_panel.update(cx, |p, cx| {
+                                p.set_commands(next, cx);
+                                p.close_editor_after_save(cx);
+                            });
+                            self.show_toast("命令已删除".to_string());
+                            self.focus_main_input(window, cx);
+                        }
+                        Err(err) => {
+                            self.cmd_panel.update(cx, |p, cx| {
+                                p.set_editor_error(err, cx);
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            CmdPanelEvent::TogglePin(idx) => {
+                if idx < self.commands.len() {
+                    let mut next = self.commands.clone();
+                    next[idx].pinned = !next[idx].pinned;
+                    self.commit_commands(next, cx);
+                }
+            }
+            CmdPanelEvent::MoveStep { idx, up } => {
+                let mut next = self.commands.clone();
+                if move_command_step(&mut next, idx, None, if up { -1 } else { 1 }) {
+                    self.commit_commands(next, cx);
+                }
+            }
+            CmdPanelEvent::MoveEdge { idx, top } => {
+                let mut next = self.commands.clone();
+                if move_command_edge(&mut next, idx, None, top) {
+                    self.commit_commands(next, cx);
+                }
+            }
+            CmdPanelEvent::Duplicate(idx) => {
+                if let Some(dup) = duplicate_command(&self.commands, idx) {
+                    let mut next = self.commands.clone();
+                    next.insert((idx + 1).min(next.len()), dup);
+                    self.commit_commands(next, cx);
+                }
+            }
+            CmdPanelEvent::HoverPreview(preview) => {
+                self.cmd_preview = preview;
+                cx.notify();
+            }
+            CmdPanelEvent::ReturnFocusTerminal => {
+                self.focus_main_input(window, cx);
             }
         }
-        match grid_action {
-            GridAction::None => {}
-            GridAction::FocusTab(idx) if idx < self.tabs.len() => {
-                self.active_tab = idx;
-                self.sync_grid_page_to_active();
-                self.local_error = None;
-                self.focus_terminal_next = true;
+    }
+
+    fn commit_commands(&mut self, next: Vec<CommandItem>, cx: &mut Context<Self>) {
+        match save_commands(Path::new(COMMANDS_FILE_NAME), &next) {
+            Ok(()) => {
+                self.commands = next.clone();
+                self.cmd_panel.update(cx, |p, cx| p.set_commands(next, cx));
             }
-            GridAction::FocusTab(_) => {}
-            GridAction::DrillDownTab(idx) if idx < self.tabs.len() => {
+            Err(err) => {
+                self.global_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_connection_action(
+        &mut self,
+        action: ConnectionUiAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ConnectionUiAction::Save => {
+                let Some(ed) = self.connection_editor.as_mut() else {
+                    return;
+                };
+                match ed.build_saved(&self.config.connection, &self.saved_connections, cx) {
+                    Ok(saved) => {
+                        let edit_idx = ed.edit_idx;
+                        let mut next = self.saved_connections.clone();
+                        if let Some(i) = edit_idx {
+                            if i < next.len() {
+                                next[i] = saved;
+                            }
+                        } else {
+                            next.push(saved);
+                        }
+                        match save_connections(Path::new(CONNECTIONS_FILE_NAME), &next) {
+                            Ok(()) => {
+                                self.saved_connections = next;
+                                self.connection_editor = None;
+                                self.show_toast("连接已保存".to_string());
+                                self.focus_main_input(window, cx);
+                            }
+                            Err(err) => {
+                                if let Some(ed) = self.connection_editor.as_mut() {
+                                    ed.validation_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        ed.validation_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ConnectionUiAction::Cancel => {
+                let is_dirty = self
+                    .connection_editor
+                    .as_ref()
+                    .is_some_and(|e| e.is_dirty(cx));
+                if is_dirty {
+                    if let Some(ed) = self.connection_editor.as_mut() {
+                        if ed.confirm_discard {
+                            self.connection_editor = None;
+                            self.focus_main_input(window, cx);
+                        } else {
+                            ed.confirm_discard = true;
+                        }
+                    }
+                } else {
+                    self.connection_editor = None;
+                    self.focus_main_input(window, cx);
+                }
+                cx.notify();
+            }
+            ConnectionUiAction::ConfirmDiscard => {
+                self.connection_editor = None;
+                self.focus_main_input(window, cx);
+                cx.notify();
+            }
+            ConnectionUiAction::CancelDiscard => {
+                if let Some(ed) = self.connection_editor.as_mut() {
+                    ed.confirm_discard = false;
+                    cx.notify();
+                }
+            }
+            ConnectionUiAction::PickKeyFile => {
+                self.pick_path_into_conn_editor(false, window, cx);
+            }
+            ConnectionUiAction::PickLoginScript => {
+                self.pick_path_into_conn_editor(true, window, cx);
+            }
+            ConnectionUiAction::RequestDelete => {
+                if let Some(ed) = self.connection_editor.as_mut() {
+                    ed.confirm_delete = true;
+                    cx.notify();
+                }
+            }
+            ConnectionUiAction::CancelDelete => {
+                if let Some(ed) = self.connection_editor.as_mut() {
+                    ed.confirm_delete = false;
+                    cx.notify();
+                }
+            }
+            ConnectionUiAction::ConfirmDelete => {
+                if let Some(idx) = self.connection_editor.as_ref().and_then(|e| e.edit_idx) {
+                    self.delete_saved_connection(idx, cx);
+                    self.connection_editor = None;
+                    self.focus_main_input(window, cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn pick_path_into_conn_editor(
+        &mut self,
+        is_script: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let wh = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let val = first.to_string_lossy().to_string();
+                let _ = cx.update_window(wh, |_, window, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(ed) = app.connection_editor.as_mut() {
+                            let target = if is_script {
+                                &ed.script_input
+                            } else {
+                                &ed.key_input
+                            };
+                            target.update(cx, |i, cx| i.set_value(val.clone(), window, cx));
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn handle_settings_action(
+        &mut self,
+        action: SettingsUiAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SettingsUiAction::Close => {
+                self.settings_open = false;
+                self.focus_main_input(window, cx);
+                cx.notify();
+            }
+            SettingsUiAction::PickIdentityFile => {
+                self.pick_path_for_setting(false, |cfg, p| cfg.connection.identity_file = p, cx);
+            }
+            SettingsUiAction::PickLoginScript => {
+                self.pick_path_for_setting(false, |cfg, p| cfg.connection.login_script = p, cx);
+            }
+            SettingsUiAction::PickDownloadDir => {
+                self.pick_path_for_setting(true, |cfg, p| cfg.transfer.sz_download_dir = p, cx);
+            }
+            SettingsUiAction::PickBatchFirmware => {
+                self.pick_path_for_setting(false, |cfg, p| cfg.transfer.batch_firmware = p, cx);
+            }
+        }
+    }
+
+    fn pick_path_for_setting(
+        &mut self,
+        directories: bool,
+        setter: impl FnOnce(&mut AppConfig, String) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let path_str = first.to_string_lossy().to_string();
+                let _ = this.update(cx, |app, cx| {
+                    GlobalConfigState::update_and_save(cx, |cfg| setter(cfg, path_str));
+                    app.poll_background_state(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn handle_lua_log_action(
+        &mut self,
+        action: LuaLogAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        match action {
+            LuaLogAction::Confirm(accepted) => {
+                if let Some(lua) = tab.lua_run.as_ref() {
+                    lua.answer_confirm(accepted);
+                }
+            }
+            LuaLogAction::CopyAll => {
+                let entries = snapshot_lua_log(&tab.lua_log);
+                let joined = entries
+                    .into_iter()
+                    .map(|e| format!("[{}] {}", e.time, e.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                cx.write_to_clipboard(ClipboardItem::new_string(joined));
+                self.show_toast("Copied".to_string());
+            }
+            LuaLogAction::Clear => {
+                clear_lua_log(&tab.lua_log);
+            }
+            LuaLogAction::Close => {
+                tab.lua_log_open = false;
+                self.focus_main_input(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_grid_action(
+        &mut self,
+        action: GridAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            GridAction::Focus(idx) => {
+                if idx < self.tabs.len() {
+                    self.active_tab = idx;
+                    self.focus_main_input(window, cx);
+                    cx.notify();
+                }
+            }
+            GridAction::DrillDown(idx) => {
+                if idx < self.tabs.len() {
+                    self.active_tab = idx;
+                    self.view_mode = ViewMode::Tabs;
+                    self.apply_config_to_tabs(cx);
+                    self.sync_repaint_interval();
+                    self.focus_main_input(window, cx);
+                    cx.notify();
+                }
+            }
+            GridAction::Close(idx) => {
+                self.close_tab_at(idx, window, cx);
+            }
+            GridAction::New => {
+                let idx = self.spawn_tab(window, cx);
                 self.active_tab = idx;
-                self.sync_grid_page_to_active();
                 self.view_mode = ViewMode::Tabs;
-                self.local_error = None;
-                self.focus_terminal_next = true;
+                self.apply_config_to_tabs(cx);
+                self.sync_repaint_interval();
+                self.focus_address_bar(window, cx);
+                cx.notify();
             }
-            GridAction::DrillDownTab(_) => {}
-            GridAction::CloseTab(idx) => self.close_tab(&ctx, idx),
-            GridAction::NewTab => self.add_new_tab(&ctx),
         }
-        match welcome_action {
-            WelcomeAction::None => {}
-            WelcomeAction::Connect(target) => self.connect_target(&ctx, &target),
+    }
+
+    fn handle_welcome_action(
+        &mut self,
+        action: WelcomeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
             WelcomeAction::ConnectSaved(idx) => {
-                if let Some(connection) = self.connections.get(idx).cloned() {
-                    self.connect_saved(&ctx, &connection);
-                }
+                self.handle_top_bar_action(TopBarAction::ConnectSaved(idx), window, cx);
+            }
+            WelcomeAction::ConnectHistory(entry) => {
+                self.handle_top_bar_action(TopBarAction::ConnectHistory(entry), window, cx);
             }
             WelcomeAction::NewConnection => {
-                let draft = ConnectionDraft::new(&self.config.connection);
-                self.open_connection_editor(&ctx, draft);
+                self.handle_top_bar_action(TopBarAction::NewSavedConnection, window, cx);
             }
             WelcomeAction::EditConnection(idx) => {
-                let draft = self.connections.get(idx).map(|connection| {
-                    ConnectionDraft::from_saved(idx, connection, &self.config.connection)
-                });
-                if let Some(draft) = draft {
-                    self.open_connection_editor(&ctx, draft);
-                }
+                self.handle_top_bar_action(TopBarAction::EditSavedConnection(idx), window, cx);
             }
             WelcomeAction::DeleteConnection(idx) => {
-                self.delete_saved_connection(&ctx, idx);
+                self.delete_saved_connection(idx, cx);
             }
             WelcomeAction::OpenSettings => {
-                self.config_open = true;
-                self.history_open = false;
+                self.handle_top_bar_action(TopBarAction::ToggleSettings, window, cx);
             }
         }
+    }
 
-        paint_window_border(&ctx);
+    fn handle_global_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.suggestions_open {
+            let query = self.address_input.read(cx).value().to_string();
+            let total = filter_saved_connections(&self.saved_connections, &query).len()
+                + filtered_history(&self.history, &query).len();
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.suggestions_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "down" if total > 0 => {
+                    self.suggestion_selected =
+                        Some(self.suggestion_selected.map_or(0, |i| (i + 1) % total));
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "up" if total > 0 => {
+                    self.suggestion_selected = Some(
+                        self.suggestion_selected
+                            .and_then(|i| i.checked_sub(1))
+                            .unwrap_or(total - 1),
+                    );
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if event.keystroke.key == "down"
+            && self
+                .address_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            let query = self.address_input.read(cx).value().to_string();
+            self.suggestions_open = true;
+            self.sync_suggestion_highlight(&query);
+            if self.suggestion_selected.is_none() {
+                let total = filter_saved_connections(&self.saved_connections, &query).len()
+                    + filtered_history(&self.history, &query).len();
+                if total > 0 {
+                    self.suggestion_selected = Some(0);
+                }
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape" {
+            if self.connection_editor.is_some() {
+                self.handle_connection_action(ConnectionUiAction::Cancel, window, cx);
+                cx.stop_propagation();
+            } else if self.settings_open {
+                self.settings_open = false;
+                self.focus_main_input(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use eframe::egui::{Event, Key, Modifiers};
+impl Render for TaktApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let app_entity = cx.entity().clone();
+        let page_info = paginate_grid(self.tabs.len(), self.grid_page);
 
-    use super::consume_alt_g_shortcuts;
+        let tab_visuals: Vec<TabVisual> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let snap = t.session.snapshot();
+                let lua_waiting = t
+                    .lua_run
+                    .as_ref()
+                    .is_some_and(|l| l.pending_confirm_message().is_some());
+                TabVisual {
+                    id: t.id,
+                    label: t.label(
+                        &self.config.connection.ip_prefix,
+                        self.config.connection.default_port,
+                    ),
+                    tooltip: t.tooltip(),
+                    state: snap.state,
+                    active: i == self.active_tab,
+                    lua_waiting,
+                    lua_failed: t.lua_last_failed,
+                    can_save: t.host.is_some(),
+                }
+            })
+            .collect();
 
-    fn alt_g_key() -> Event {
-        Event::Key {
-            key: Key::G,
-            physical_key: Some(Key::G),
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::ALT,
-        }
-    }
+        let address_text = self.address_input.read(cx).value().to_string();
 
-    #[test]
-    fn alt_g_consumes_only_its_adjacent_text() {
-        let mut events = vec![
-            alt_g_key(),
-            Event::Text("g".to_string()),
-            Event::Key {
-                key: Key::G,
-                physical_key: Some(Key::G),
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            },
-            Event::Text("g".to_string()),
-        ];
+        let top_bar_el = if !self.zen_mode {
+            let app_cb = app_entity.clone();
+            Some(
+                render_top_bar(
+                    TopBarRenderState {
+                        config: &self.config,
+                        address_input: &self.address_input,
+                        address_text: &address_text,
+                        tabs: &tab_visuals,
+                        is_grid: self.view_mode == ViewMode::Grid,
+                        grid_page: page_info.page,
+                        grid_total_pages: page_info.total_pages,
+                        cmd_panel_open: self.cmd_panel_open,
+                        settings_open: self.settings_open,
+                    },
+                    move |act, window, cx| {
+                        app_cb.update(cx, |this, cx| this.handle_top_bar_action(act, window, cx));
+                    },
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
 
-        assert!(consume_alt_g_shortcuts(&mut events));
-        assert_eq!(
-            events,
-            vec![
-                Event::Key {
-                    key: Key::G,
-                    physical_key: Some(Key::G),
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
+        // Main center workspace
+        let center_content: AnyElement = if let Some(ed) = self.connection_editor.as_ref() {
+            let app_cb = app_entity.clone();
+            render_connection_editor(
+                ed,
+                move |act, window, cx| {
+                    app_cb.update(cx, |this, cx| {
+                        this.handle_connection_action(act, window, cx);
+                    });
                 },
-                Event::Text("g".to_string()),
-            ]
+                cx,
+            )
+            .into_any_element()
+        } else if self.settings_open {
+            let app_cb = app_entity.clone();
+            render_settings_view(
+                move |act, window, cx| {
+                    app_cb.update(cx, |this, cx| {
+                        this.handle_settings_action(act, window, cx);
+                    });
+                },
+                cx,
+            )
+            .into_any_element()
+        } else if self.view_mode == ViewMode::Grid {
+            let app_cb = app_entity.clone();
+            render_grid_view(
+                &self.tabs,
+                self.active_tab,
+                page_info,
+                &self.config.connection.ip_prefix,
+                self.config.connection.default_port,
+                &self.config.grid,
+                self.broadcast,
+                move |act, window, cx| {
+                    app_cb.update(cx, |this, cx| this.handle_grid_action(act, window, cx));
+                },
+                cx,
+            )
+            .into_any_element()
+        } else if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.is_idle() {
+                let app_cb = app_entity.clone();
+                render_welcome_view(
+                    &self.config,
+                    &self.history,
+                    &self.saved_connections,
+                    move |act, window, cx| {
+                        app_cb.update(cx, |this, cx| {
+                            this.handle_welcome_action(act, window, cx);
+                        });
+                    },
+                    cx,
+                )
+                .into_any_element()
+            } else {
+                let term_el: AnyElement = tab
+                    .terminal
+                    .as_ref()
+                    .map(|tv| tv.clone().into_any_element())
+                    .unwrap_or_else(|| div().size_full().bg(bg_canvas()).into_any_element());
+
+                if tab.lua_log_open {
+                    let entries = snapshot_lua_log(&tab.lua_log);
+                    let lua_state = tab.lua_run.as_ref().and_then(|l| l.ui_state());
+                    let pending_confirm = tab
+                        .lua_run
+                        .as_ref()
+                        .and_then(|l| l.pending_confirm_message());
+                    let app_cb = app_entity.clone();
+                    let lua_panel = render_lua_log_panel(
+                        tab.lua_last_script.as_deref(),
+                        lua_state.as_ref(),
+                        tab.lua_last_failed,
+                        tab.lua_last_stopped,
+                        pending_confirm.as_deref(),
+                        &entries,
+                        move |act, window, cx| {
+                            app_cb.update(cx, |this, cx| {
+                                this.handle_lua_log_action(act, window, cx);
+                            });
+                        },
+                        cx,
+                    );
+                    v_resizable("takt-term-lua-split")
+                        .child(resizable_panel().child(term_el))
+                        .child(
+                            resizable_panel()
+                                .size(px(200.0))
+                                .size_range(px(120.0)..px(460.0))
+                                .child(lua_panel),
+                        )
+                        .into_any_element()
+                } else {
+                    term_el
+                }
+            }
+        } else {
+            div().size_full().bg(bg_canvas()).into_any_element()
+        };
+
+        let show_drawer = !self.zen_mode
+            && self.cmd_panel_open
+            && !self.settings_open
+            && self.connection_editor.is_none();
+
+        let body_el: AnyElement = if show_drawer {
+            h_resizable("takt-main-split")
+                .child(resizable_panel().child(center_content))
+                .child(
+                    resizable_panel()
+                        .size(px(310.0))
+                        .size_range(px(240.0)..px(480.0))
+                        .child(self.cmd_panel.clone()),
+                )
+                .into_any_element()
+        } else {
+            center_content
+        };
+
+        // Status bar
+        let active_tab_ref = self.tabs.get(self.active_tab);
+        let default_snap = crate::ssh::session::SessionSnapshot::default();
+        let active_snap = active_tab_ref
+            .map(|t| t.session.snapshot())
+            .unwrap_or(default_snap);
+        let term_size = active_tab_ref
+            .and_then(|t| t.terminal.as_ref())
+            .map_or((100, 30), |tv| tv.read(cx).current_size());
+        let lua_state = active_tab_ref.and_then(|t| t.lua_run.as_ref().and_then(|l| l.ui_state()));
+        let lua_waiting = active_tab_ref.is_some_and(|t| {
+            t.lua_run
+                .as_ref()
+                .is_some_and(|l| l.pending_confirm_message().is_some())
+        });
+        let lua_failed = active_tab_ref.is_some_and(|t| t.lua_last_failed);
+        let lua_log_open = active_tab_ref.is_some_and(|t| t.lua_log_open);
+        let has_lua_log = active_tab_ref.is_some_and(|t| lua_log_len(&t.lua_log) > 0);
+        let is_logging = active_tab_ref.is_some_and(|t| t.session.is_logging());
+        let active_err = active_tab_ref
+            .and_then(|t| t.last_error.as_deref())
+            .or(self.global_error.as_deref());
+        let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
+
+        let status_cb = app_entity.clone();
+        let status_bar_el = render_status_bar(
+            StatusBarRenderState {
+                snapshot: &active_snap,
+                term_size,
+                lua_state: lua_state.as_ref(),
+                lua_waiting,
+                lua_failed,
+                lua_log_open,
+                has_lua_log,
+                is_logging,
+                firmware_lock: self.firmware_lock.as_ref(),
+                error: active_err,
+                toast: toast_str,
+                cmd_preview: self.cmd_preview.as_deref(),
+            },
+            move |act, window, cx| {
+                status_cb.update(cx, |this, cx| {
+                    this.handle_status_bar_action(act, window, cx);
+                });
+            },
+            cx,
         );
+
+        let suggestions_overlay = if self.suggestions_open && !self.zen_mode {
+            let app_cb = app_entity.clone();
+            Some(
+                div()
+                    .absolute()
+                    .top(px(48.0))
+                    .left(px(80.0))
+                    .child(render_suggestions_popup(
+                        &self.saved_connections,
+                        &self.history,
+                        &address_text,
+                        &self.config.connection,
+                        self.suggestion_selected,
+                        move |act, window, cx| {
+                            app_cb.update(cx, |this, cx| {
+                                this.handle_top_bar_action(act, window, cx);
+                            });
+                        },
+                        cx,
+                    )),
+            )
+        } else {
+            None
+        };
+
+        let root_fg = cx.theme().foreground;
+        v_flex()
+            .relative()
+            .size_full()
+            .bg(bg_canvas())
+            .text_color(root_fg)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_global_key_down))
+            .on_action(cx.listener(|this, _: &FocusCmdSearch, window, cx| {
+                if this.connection_editor.is_some() {
+                    return;
+                }
+                this.zen_mode = false;
+                this.settings_open = false;
+                this.cmd_panel_open = true;
+                this.cmd_panel
+                    .update(cx, |p, cx| p.focus_search(window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusAddressBar, window, cx| {
+                if this.connection_editor.is_some() {
+                    return;
+                }
+                this.zen_mode = false;
+                this.focus_address_bar(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                if this.connection_editor.is_none() {
+                    this.handle_top_bar_action(TopBarAction::NewTab, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if this.connection_editor.is_none() {
+                    let idx = this.active_tab;
+                    this.close_tab_at(idx, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
+                if this.connection_editor.is_none() {
+                    this.handle_top_bar_action(TopBarAction::ToggleSettings, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleZen, _, cx| {
+                this.zen_mode = !this.zen_mode;
+                if this.zen_mode {
+                    this.suggestions_open = false;
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleGrid, window, cx| {
+                if this.connection_editor.is_none() && !this.settings_open {
+                    this.handle_top_bar_action(TopBarAction::ToggleViewMode, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLuaLog, window, cx| {
+                if this.connection_editor.is_none() {
+                    this.handle_status_bar_action(StatusBarAction::ToggleLuaLog, window, cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.suggestions_open {
+                        this.suggestions_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .when_some(top_bar_el, |root, bar| root.child(bar))
+            .child(div().flex_1().min_h_0().w_full().child(body_el))
+            .child(status_bar_el)
+            .when_some(suggestions_overlay, |root, pop| root.child(pop))
     }
+}
+
+fn compute_firmware_lock(config: &AppConfig) -> Option<FirmwareLockInfo> {
+    if !config.transfer.batch_lock_enabled {
+        return None;
+    }
+    let raw = config.transfer.batch_firmware.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_file() {
+        return None;
+    }
+    let short_sha256 = compute_short_sha256(&path).ok()?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw)
+        .to_string();
+    Some(FirmwareLockInfo {
+        filename,
+        short_sha256,
+    })
 }

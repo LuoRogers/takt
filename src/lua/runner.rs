@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Local;
-use eframe::egui;
 use mlua::{HookTriggers, Lua, VmState};
 use tokio::sync::{oneshot, watch};
 
@@ -12,6 +11,7 @@ use super::api::{HostContext, register_host_apis};
 use crate::config::AppConfig;
 pub use crate::echo_buffer::CancelSignal;
 use crate::ssh::session::SessionBridge;
+use crate::ssh::transport::RepaintSignal;
 
 const HOOK_INSTRUCTION_STEP: u32 = 200;
 const MAX_LUA_LOG_ENTRIES: usize = 500;
@@ -97,13 +97,12 @@ pub struct LuaRunHandle {
     finish_rx: watch::Receiver<Option<Result<String, String>>>,
     confirm_slot: ConfirmSlot,
     history_dirty: Arc<AtomicBool>,
-    script_path: PathBuf,
 }
 
 impl LuaRunHandle {
     pub fn spawn(
         runtime: &tokio::runtime::Handle,
-        ctx: egui::Context,
+        repaint: RepaintSignal,
         script_path: PathBuf,
         bridge: SessionBridge,
         config: AppConfig,
@@ -142,7 +141,7 @@ impl LuaRunHandle {
             confirm_slot: Arc::clone(&confirm_slot),
             history_dirty: Arc::clone(&history_dirty),
             log_buf: Arc::clone(&log_buf),
-            egui_ctx: ctx.clone(),
+            repaint: repaint.clone(),
         };
 
         runtime.spawn(async move {
@@ -152,10 +151,10 @@ impl LuaRunHandle {
                 Err(err) => push_lua_log(&log_buf, LuaLogLevel::Error, err.clone()),
             }
             if finish_tx.send(Some(outcome)).is_ok() {
-                ctx.request_repaint();
+                repaint.request_repaint();
             }
             if state_tx.send(None).is_ok() {
-                ctx.request_repaint();
+                repaint.request_repaint();
             }
         });
 
@@ -165,16 +164,11 @@ impl LuaRunHandle {
             finish_rx,
             confirm_slot,
             history_dirty,
-            script_path,
         }
     }
 
     pub fn ui_state(&self) -> Option<LuaUiState> {
         self.state_rx.borrow().clone()
-    }
-
-    pub fn script_path(&self) -> &PathBuf {
-        &self.script_path
     }
 
     pub fn pending_confirm_message(&self) -> Option<String> {

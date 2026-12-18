@@ -1,19 +1,24 @@
-FROM rust:1.94-bookworm
+FROM rust:1.100-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
+        cmake \
+        clang \
+        lld \
+        llvm \
         libgtk-3-dev \
         libxkbcommon-dev \
+        libxkbcommon-x11-dev \
+        libx11-xcb-dev \
         libwayland-dev \
         libfontconfig1-dev \
-        mingw-w64 \
+        libssl-dev \
+        libzstd-dev \
+        libvulkan1 \
         zip \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add rustfmt clippy \
-    && rustup target add x86_64-pc-windows-gnu
-
-ENV CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
-ENV CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
-ENV AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
+    && rustup target add x86_64-pc-windows-msvc \
+    && cargo install --locked cargo-xwin

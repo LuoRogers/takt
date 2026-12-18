@@ -65,17 +65,30 @@ END
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_env == "msvc" {
-        let rc_exe = find_msvc_rc().expect("failed to locate Windows SDK rc.exe");
-        let res_path = out_dir.join("takt.res");
-        let status = Command::new(&rc_exe)
-            .arg("/nologo")
-            .arg("/fo")
-            .arg(&res_path)
-            .arg(&rc_path)
-            .status()
-            .expect("failed to invoke rc.exe");
-        assert!(status.success(), "rc.exe exited with status {status}");
-        println!("cargo:rustc-link-arg-bin=takt={}", res_path.display());
+        if let Some(rc_exe) = find_msvc_rc() {
+            let res_path = out_dir.join("takt.res");
+            let status = Command::new(&rc_exe)
+                .arg("/nologo")
+                .arg("/fo")
+                .arg(&res_path)
+                .arg(&rc_path)
+                .status()
+                .expect("failed to invoke rc.exe");
+            assert!(status.success(), "rc.exe exited with status {status}");
+            println!("cargo:rustc-link-arg-bin=takt={}", res_path.display());
+        } else if let Some(llvm_rc) = find_llvm_rc() {
+            let res_path = out_dir.join("takt.res");
+            let status = Command::new(&llvm_rc)
+                .arg("/FO")
+                .arg(&res_path)
+                .arg(&rc_path)
+                .status()
+                .expect("failed to invoke llvm-rc");
+            assert!(status.success(), "llvm-rc exited with status {status}");
+            println!("cargo:rustc-link-arg-bin=takt={}", res_path.display());
+        } else {
+            println!("cargo:warning=rc.exe / llvm-rc not found, skipping Windows icon resource");
+        }
     } else if target_env == "gnu" {
         let windres = find_windres().expect("failed to locate windres for windows-gnu target");
         let obj_path = out_dir.join("takt_res.o");
@@ -116,6 +129,15 @@ fn find_msvc_rc() -> Option<PathBuf> {
         .collect();
     versions.sort();
     versions.pop().map(|p| p.join("x64").join("rc.exe"))
+}
+
+fn find_llvm_rc() -> Option<String> {
+    for candidate in ["llvm-rc", "llvm-rc-18", "llvm-rc-17"] {
+        if Command::new(candidate).arg("/?").output().is_ok() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
 }
 
 fn find_windres() -> Option<String> {

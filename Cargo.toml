@@ -1,17 +1,17 @@
 [package]
 name = "takt"
-version = "1.6.1"
+version = "2.0.0-alpha.1"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
-eframe = "0.35"
+gpui-kit = "1.0.0"
 alacritty_terminal = "0.26"
 russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption", "hash-sha1"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
 arboard = "3"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
-raw-window-handle = "0.6"
 zmodem2 = "0.7"
 rfd = "0.18"
 chrono = "0.4"
@@ -19,8 +19,14 @@ sha2 = "0.11"
 mlua = { version = "0.12", features = ["lua54", "vendored", "async", "send"] }
 regex = "1"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+[profile.dev.package]
+gpui = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-kit-assets = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
 
 [profile.release]
 lto = "thin"

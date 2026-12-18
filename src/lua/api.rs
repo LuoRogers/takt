@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Local;
-use eframe::egui;
 use mlua::{Lua, MultiValue, Table, Value};
 use regex::Regex;
 use tokio::sync::{oneshot, watch};
@@ -17,6 +16,7 @@ use super::runner::{
 use crate::config::{AppConfig, IP_HISTORY_CSV_PATH};
 use crate::echo_buffer::CancelSignal;
 use crate::ssh::session::{SessionBridge, SessionState};
+use crate::ssh::transport::RepaintSignal;
 
 static FS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -46,7 +46,7 @@ pub(crate) struct HostContext {
     pub confirm_slot: ConfirmSlot,
     pub history_dirty: Arc<AtomicBool>,
     pub log_buf: LuaLogBuffer,
-    pub egui_ctx: egui::Context,
+    pub repaint: RepaintSignal,
 }
 
 pub(crate) fn register_host_apis(lua: &Lua, ctx: HostContext) -> mlua::Result<()> {
@@ -242,7 +242,7 @@ fn register_fs_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     )?;
 
     let dirty = Arc::clone(&ctx.history_dirty);
-    let egui_ctx = ctx.egui_ctx.clone();
+    let repaint = ctx.repaint.clone();
     tbl.set(
         "write",
         lua.create_function(move |_, (raw_path, content): (String, String)| {
@@ -250,14 +250,14 @@ fn register_fs_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
             fs_write_locked(&path, &content).map_err(mlua::Error::runtime)?;
             if is_ip_history_path(&raw_path, &path) {
                 dirty.store(true, Ordering::Release);
-                egui_ctx.request_repaint();
+                repaint.request_repaint();
             }
             Ok(())
         })?,
     )?;
 
     let dirty = Arc::clone(&ctx.history_dirty);
-    let egui_ctx = ctx.egui_ctx.clone();
+    let repaint = ctx.repaint.clone();
     tbl.set(
         "append",
         lua.create_function(move |_, (raw_path, content): (String, String)| {
@@ -265,14 +265,14 @@ fn register_fs_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
             fs_append_locked(&path, &content).map_err(mlua::Error::runtime)?;
             if is_ip_history_path(&raw_path, &path) {
                 dirty.store(true, Ordering::Release);
-                egui_ctx.request_repaint();
+                repaint.request_repaint();
             }
             Ok(())
         })?,
     )?;
 
     let dirty = Arc::clone(&ctx.history_dirty);
-    let egui_ctx = ctx.egui_ctx.clone();
+    let repaint = ctx.repaint.clone();
     tbl.set(
         "append_unique",
         lua.create_function(move |_, (raw_path, key, line): (String, String, String)| {
@@ -281,7 +281,7 @@ fn register_fs_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
                 fs_append_unique_locked(&path, &key, &line).map_err(mlua::Error::runtime)?;
             if added && is_ip_history_path(&raw_path, &path) {
                 dirty.store(true, Ordering::Release);
-                egui_ctx.request_repaint();
+                repaint.request_repaint();
             }
             Ok(added)
         })?,
@@ -659,7 +659,7 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     let script_name = ctx.script_name.clone();
     let script_path = ctx.script_path.clone();
     let log_buf = Arc::clone(&ctx.log_buf);
-    let egui_ctx = ctx.egui_ctx.clone();
+    let repaint = ctx.repaint.clone();
     tbl.set(
         "status",
         lua.create_function(move |_, msg: String| {
@@ -672,7 +672,7 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
                 }))
                 .is_ok()
             {
-                egui_ctx.request_repaint();
+                repaint.request_repaint();
             }
             Ok(())
         })?,
@@ -681,14 +681,14 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     let slot = Arc::clone(&ctx.confirm_slot);
     let cancel = ctx.cancel.clone();
     let log_buf = Arc::clone(&ctx.log_buf);
-    let egui_ctx = ctx.egui_ctx.clone();
+    let repaint = ctx.repaint.clone();
     tbl.set(
         "confirm",
         lua.create_async_function(move |_, msg: String| {
             let slot = Arc::clone(&slot);
             let cancel = cancel.clone();
             let log_buf = Arc::clone(&log_buf);
-            let egui_ctx = egui_ctx.clone();
+            let repaint = repaint.clone();
             async move {
                 push_lua_log(&log_buf, LuaLogLevel::Info, format!("等待确认: {msg}"));
                 let (tx, rx) = oneshot::channel();
@@ -696,7 +696,7 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
                     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some(PendingConfirm::new(msg, tx));
                 }
-                egui_ctx.request_repaint();
+                repaint.request_repaint();
 
                 let res = tokio::select! {
                     () = cancel.cancelled() => Err(mlua::Error::runtime("aborted")),
@@ -708,7 +708,7 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
                     Err(_) => {
                         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
                         *guard = None;
-                        egui_ctx.request_repaint();
+                        repaint.request_repaint();
                     }
                 }
                 res
@@ -721,7 +721,7 @@ fn register_ui_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
 
 fn register_print_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
     let log_buf = Arc::clone(&ctx.log_buf);
-    let egui_ctx = ctx.egui_ctx.clone();
+    let repaint = ctx.repaint.clone();
     let print_fn = lua.create_function(move |_, args: MultiValue| {
         let mut parts = Vec::with_capacity(args.len());
         for val in args {
@@ -736,7 +736,7 @@ fn register_print_api(lua: &Lua, ctx: &HostContext) -> mlua::Result<()> {
             parts.push(s);
         }
         push_lua_log(&log_buf, LuaLogLevel::Info, parts.join("\t"));
-        egui_ctx.request_repaint();
+        repaint.request_repaint();
         Ok(())
     })?;
     lua.globals().set("print", print_fn)

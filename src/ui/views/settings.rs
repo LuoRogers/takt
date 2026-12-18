@@ -1,973 +1,566 @@
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::path::Path;
 
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, Slider, Stroke, Vec2,
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::setting::{
+    NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::*;
 
-use crate::config::{
-    AppConfig, ConnectionConfig, CursorStyle, FirmwareLockInfo, GridConfig, TerminalConfig,
-    TransferConfig,
-};
-use crate::ui::file_picker::{FilePicker, PickResult};
-use crate::ui::icons::{
-    icon_btn, paint_cross, paint_eye, paint_folder, paint_grid, paint_keyboard, paint_sliders,
-    paint_terminal_badge, paint_transfer,
-};
-use crate::ui::theme::{
-    BG_BAR, BG_CANVAS, BG_HOVER, BORDER_SUBTLE, COLOR_CYAN, COLOR_ERROR, COLOR_IDLE, COLOR_ONLINE,
-    TEXT_MUTED, TEXT_PRIMARY,
-};
-use crate::ui::widgets::{
-    FormRow, TextField, field_width, ghost_btn, hairline_h, primary_btn, toggle_switch,
-};
-use crate::zmodem::util::compute_short_sha256;
+use crate::config::{AppConfig, CONFIG_FILE_NAME, CursorStyle, save};
 
-const SECTION_TEXT: Color32 = Color32::from_rgb(0x6E, 0x76, 0x81);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsSection {
-    #[default]
-    Connection,
-    Terminal,
-    Grid,
-    Transfer,
-    Shortcuts,
+pub struct GlobalConfigState {
+    pub config: AppConfig,
+    pub last_error: Option<String>,
+    pub revision: u64,
 }
 
-#[derive(Default)]
-pub struct FirmwareLockWatcher {
-    info: Option<FirmwareLockInfo>,
-    rx: Option<mpsc::Receiver<Result<FirmwareLockInfo, String>>>,
-}
+impl Global for GlobalConfigState {}
 
-impl FirmwareLockWatcher {
-    pub fn info(&self) -> Option<&FirmwareLockInfo> {
-        self.info.as_ref()
-    }
-
-    pub fn refresh(
-        &mut self,
-        runtime: &tokio::runtime::Handle,
-        ctx: &egui::Context,
-        cfg: &TransferConfig,
-    ) {
-        self.info = None;
-        self.rx = None;
-        if !cfg.batch_lock_enabled {
-            return;
-        }
-        let raw_path = cfg.batch_firmware.trim();
-        if raw_path.is_empty() {
-            return;
-        }
-        let path = PathBuf::from(raw_path);
-        let filename = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(raw_path)
-            .to_string();
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        let ctx_clone = ctx.clone();
-        runtime.spawn_blocking(move || {
-            let res = compute_short_sha256(&path).map(|short_sha256| FirmwareLockInfo {
-                filename,
-                short_sha256,
-            });
-            if tx.send(res).is_ok() {
-                ctx_clone.request_repaint();
-            }
+impl GlobalConfigState {
+    pub fn init(config: AppConfig, cx: &mut App) {
+        cx.set_global(Self {
+            config,
+            last_error: None,
+            revision: 0,
         });
     }
 
-    pub fn poll(&mut self) -> Option<String> {
-        let rx = self.rx.as_ref()?;
-        match rx.try_recv() {
-            Ok(Ok(info)) => {
-                self.info = Some(info);
-                self.rx = None;
-                None
-            }
-            Ok(Err(err)) => {
-                self.rx = None;
-                Some(err)
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.rx = None;
-                None
-            }
-            Err(mpsc::TryRecvError::Empty) => None,
-        }
-    }
-}
-
-enum PickerTarget {
-    DownloadDir,
-    BatchFirmware,
-    LoginScript,
-    IdentityFile,
-}
-
-pub struct ConfigDraft {
-    pub section: SettingsSection,
-    pub ip_prefix: String,
-    pub port_text: String,
-    pub username: String,
-    pub password: String,
-    pub identity_file: String,
-    pub show_password: bool,
-    pub auto_reconnect: bool,
-    pub interval_text: String,
-    pub login_script: String,
-    pub font_size: f32,
-    pub line_height: f32,
-    pub cursor_style: CursorStyle,
-    pub copy_on_select: bool,
-    pub right_click_paste: bool,
-    pub grid_gap_px: f32,
-    pub grid_compact_font_delta: f32,
-    pub grid_refresh_hz: u64,
-    pub grid_show_add_slot: bool,
-    pub sz_download_dir: String,
-    pub batch_firmware: String,
-    pub batch_lock_enabled: bool,
-    pub error: Option<String>,
-    picker_target: Option<PickerTarget>,
-    picker: FilePicker,
-}
-
-impl ConfigDraft {
-    pub fn from_config(cfg: &AppConfig) -> Self {
-        Self {
-            section: SettingsSection::Connection,
-            ip_prefix: cfg.connection.ip_prefix.clone(),
-            port_text: cfg.connection.default_port.to_string(),
-            username: cfg.connection.username.clone(),
-            password: cfg.connection.password.clone(),
-            identity_file: cfg.connection.identity_file.clone(),
-            show_password: false,
-            auto_reconnect: cfg.connection.auto_reconnect,
-            interval_text: cfg.connection.reconnect_interval_secs.to_string(),
-            login_script: cfg.connection.login_script.clone(),
-            font_size: cfg.terminal.font_size.clamp(10.0, 24.0),
-            line_height: cfg.terminal.line_height.clamp(1.05, 1.60),
-            cursor_style: cfg.terminal.cursor_style,
-            copy_on_select: cfg.terminal.copy_on_select,
-            right_click_paste: cfg.terminal.right_click_paste,
-            grid_gap_px: cfg.grid.gap_px.clamp(1.0, 6.0),
-            grid_compact_font_delta: cfg.grid.compact_font_delta.clamp(0.0, 3.0),
-            grid_refresh_hz: cfg.grid.refresh_hz.clamp(15, 60),
-            grid_show_add_slot: cfg.grid.show_add_slot,
-            sz_download_dir: cfg.transfer.sz_download_dir.clone(),
-            batch_firmware: cfg.transfer.batch_firmware.clone(),
-            batch_lock_enabled: cfg.transfer.batch_lock_enabled,
-            error: None,
-            picker_target: None,
-            picker: FilePicker::new(),
-        }
-    }
-
-    fn reset_defaults(&mut self) {
-        let keep_section = self.section;
-        *self = Self::from_config(&AppConfig::default());
-        self.section = keep_section;
-    }
-
-    fn is_modified(&self, cfg: &AppConfig) -> bool {
-        self.ip_prefix != cfg.connection.ip_prefix
-            || self.port_text != cfg.connection.default_port.to_string()
-            || self.username != cfg.connection.username
-            || self.password != cfg.connection.password
-            || self.identity_file != cfg.connection.identity_file
-            || self.auto_reconnect != cfg.connection.auto_reconnect
-            || self.interval_text != cfg.connection.reconnect_interval_secs.to_string()
-            || self.login_script != cfg.connection.login_script
-            || self.font_size != cfg.terminal.font_size.clamp(10.0, 24.0)
-            || self.line_height != cfg.terminal.line_height.clamp(1.05, 1.60)
-            || self.cursor_style != cfg.terminal.cursor_style
-            || self.copy_on_select != cfg.terminal.copy_on_select
-            || self.right_click_paste != cfg.terminal.right_click_paste
-            || self.grid_gap_px != cfg.grid.gap_px.clamp(1.0, 6.0)
-            || self.grid_compact_font_delta != cfg.grid.compact_font_delta.clamp(0.0, 3.0)
-            || self.grid_refresh_hz != cfg.grid.refresh_hz.clamp(15, 60)
-            || self.grid_show_add_slot != cfg.grid.show_add_slot
-            || self.sz_download_dir != cfg.transfer.sz_download_dir
-            || self.batch_firmware != cfg.transfer.batch_firmware
-            || self.batch_lock_enabled != cfg.transfer.batch_lock_enabled
-    }
-
-    fn poll_picker(&mut self) {
-        let Some(result) = self.picker.poll() else {
-            return;
-        };
-        let Some(target) = self.picker_target.take() else {
-            return;
-        };
-        if let PickResult::Picked(paths) = result
-            && let Some(path) = paths.into_iter().next()
-        {
-            let text = path.to_string_lossy().to_string();
-            match target {
-                PickerTarget::DownloadDir => self.sz_download_dir = text,
-                PickerTarget::BatchFirmware => self.batch_firmware = text,
-                PickerTarget::LoginScript => self.login_script = text,
-                PickerTarget::IdentityFile => self.identity_file = text,
-            }
-        }
-    }
-
-    fn spawn_dir_picker(&mut self, ctx: egui::Context) {
-        if self.picker.is_pending() {
-            return;
-        }
-        if self.picker.pick_folder(&ctx) {
-            self.picker_target = Some(PickerTarget::DownloadDir);
-        }
-    }
-
-    fn spawn_file_picker(&mut self, target: PickerTarget, ctx: egui::Context) {
-        if self.picker.is_pending() {
-            return;
-        }
-        if self.picker.pick_file(&ctx) {
-            self.picker_target = Some(target);
-        }
-    }
-
-    fn build(&self) -> Result<AppConfig, String> {
-        let default_port = self
-            .port_text
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| "端口无效 (1–65535)".to_string())?;
-        if default_port == 0 {
-            return Err("端口无效 (1–65535)".to_string());
-        }
-        let reconnect_interval_secs = self
-            .interval_text
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|seconds| *seconds > 0)
-            .ok_or_else(|| "重连间隔必须为正整数".to_string())?;
-        let sz_dir = self.sz_download_dir.trim();
-        let sz_download_dir = if sz_dir.is_empty() {
-            "workspace/downloads".to_string()
-        } else {
-            sz_dir.to_string()
-        };
-
-        Ok(AppConfig {
-            connection: ConnectionConfig {
-                ip_prefix: self.ip_prefix.trim().to_string(),
-                default_port,
-                username: self.username.trim().to_string(),
-                password: self.password.clone(),
-                identity_file: self.identity_file.trim().to_string(),
-                auto_reconnect: self.auto_reconnect,
-                reconnect_interval_secs,
-                login_script: self.login_script.trim().to_string(),
-            },
-            terminal: TerminalConfig {
-                font_size: (self.font_size * 2.0).round() / 2.0,
-                line_height: (self.line_height * 20.0).round() / 20.0,
-                cursor_style: self.cursor_style,
-                copy_on_select: self.copy_on_select,
-                right_click_paste: self.right_click_paste,
-            },
-            grid: GridConfig {
-                gap_px: self.grid_gap_px.round().clamp(1.0, 6.0),
-                compact_font_delta: (self.grid_compact_font_delta * 10.0).round() / 10.0,
-                refresh_hz: self.grid_refresh_hz.clamp(15, 60),
-                show_add_slot: self.grid_show_add_slot,
-            },
-            transfer: TransferConfig {
-                sz_download_dir,
-                batch_firmware: self.batch_firmware.trim().to_string(),
-                batch_lock_enabled: self.batch_lock_enabled,
-            },
-        })
-    }
-}
-
-pub enum SettingsOutcome {
-    None,
-    Save(Box<AppConfig>),
-    Close,
-}
-
-pub fn show_settings_view(
-    ui: &mut egui::Ui,
-    draft: &mut ConfigDraft,
-    saved_config: &AppConfig,
-    firmware_lock: Option<&FirmwareLockInfo>,
-) -> SettingsOutcome {
-    draft.poll_picker();
-
-    if !draft.picker.is_pending()
-        && ui
-            .ctx()
-            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-    {
-        return SettingsOutcome::Close;
-    }
-    let save_shortcut = !draft.picker.is_pending()
-        && ui
-            .ctx()
-            .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Enter));
-    if draft.error.is_some() && draft.build().is_ok() {
-        draft.error = None;
-    }
-
-    let mut outcome = SettingsOutcome::None;
-    let avail = ui.available_size();
-    let inset = if avail.x < 620.0 { 8.0 } else { 16.0 };
-    let container_w = 760.0_f32.min((avail.x - inset * 2.0).max(0.0));
-    let container_h = (avail.y - 16.0).max(0.0);
-
-    let (outer_rect, _) = ui.allocate_exact_size(avail, Sense::hover());
-    let card_x = outer_rect.center().x - container_w * 0.5;
-    let card_y = outer_rect.min.y + 8.0;
-    let card_rect = Rect::from_min_size(
-        Pos2::new(card_x, card_y),
-        Vec2::new(container_w, container_h),
-    );
-
-    let header_h = 42.0;
-    let footer_h = 46.0;
-    let nav_w = if container_w < 620.0 { 128.0 } else { 148.0 };
-
-    let header_rect = Rect::from_min_max(
-        card_rect.min,
-        Pos2::new(card_rect.max.x, card_rect.min.y + header_h),
-    );
-    let footer_rect = Rect::from_min_max(
-        Pos2::new(card_rect.min.x, card_rect.max.y - footer_h),
-        card_rect.max,
-    );
-    let body_top = header_rect.max.y + 1.0;
-    let body_bottom = footer_rect.min.y - 1.0;
-    let nav_rect = Rect::from_min_max(
-        Pos2::new(card_rect.min.x, body_top),
-        Pos2::new(card_rect.min.x + nav_w, body_bottom),
-    );
-    let content_rect = Rect::from_min_max(
-        Pos2::new(nav_rect.max.x + 1.0, body_top),
-        Pos2::new(card_rect.max.x, body_bottom),
-    );
-
-    let p = ui.painter();
-    p.rect_filled(card_rect, CornerRadius::same(6), BG_CANVAS);
-    p.rect_filled(
-        header_rect,
-        CornerRadius {
-            nw: 8,
-            ne: 8,
-            sw: 0,
-            se: 0,
-        },
-        BG_BAR,
-    );
-    p.rect_filled(
-        footer_rect,
-        CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: 8,
-            se: 8,
-        },
-        BG_BAR,
-    );
-    p.rect_filled(nav_rect, CornerRadius::ZERO, BG_BAR);
-
-    let div = Stroke::new(1.0, BORDER_SUBTLE);
-    p.line_segment([header_rect.left_bottom(), header_rect.right_bottom()], div);
-    p.line_segment([footer_rect.left_top(), footer_rect.right_top()], div);
-    p.line_segment([nav_rect.right_top(), nav_rect.right_bottom()], div);
-    let mut hdr_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(header_rect.shrink2(Vec2::new(16.0, 0.0)))
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    hdr_ui.label(
-        RichText::new("设置")
-            .color(TEXT_PRIMARY)
-            .size(14.0)
-            .strong(),
-    );
-    hdr_ui.add_space(6.0);
-    hdr_ui.label(
-        RichText::new(if draft.is_modified(saved_config) {
-            "未保存"
-        } else {
-            "config.toml"
-        })
-        .color(COLOR_IDLE)
-        .size(11.0),
-    );
-    hdr_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if icon_btn(
-            ui,
-            Vec2::splat(24.0),
-            false,
-            TEXT_MUTED,
-            TEXT_PRIMARY,
-            paint_cross,
-        )
-        .on_hover_text("关闭设置 (Esc)")
-        .clicked()
-        {
-            outcome = SettingsOutcome::Close;
-        }
-    });
-
-    let mut nav_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(nav_rect.shrink2(Vec2::new(10.0, 12.0)))
-            .layout(Layout::top_down(Align::LEFT)),
-    );
-    ScrollArea::vertical()
-        .id_salt("takt_settings_nav")
-        .auto_shrink([false, false])
-        .show(&mut nav_ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            for (section, title, icon) in [
-                (
-                    SettingsSection::Connection,
-                    "连接配置",
-                    paint_sliders as fn(&egui::Painter, Pos2, Color32),
-                ),
-                (
-                    SettingsSection::Terminal,
-                    "外观与终端",
-                    paint_settings_terminal,
-                ),
-                (SettingsSection::Grid, "网格平铺", paint_grid),
-                (SettingsSection::Transfer, "文件传输", paint_transfer),
-                (SettingsSection::Shortcuts, "快捷键", paint_keyboard),
-            ] {
-                if nav_item(ui, title, draft.section == section, icon).clicked() {
-                    draft.section = section;
-                }
-            }
-        });
-
-    let content_inner = content_rect.shrink2(Vec2::new(16.0, 12.0));
-    let mut body_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(content_inner)
-            .layout(Layout::top_down(Align::LEFT)),
-    );
-    body_ui.set_clip_rect(content_rect);
-    ScrollArea::vertical()
-        .id_salt(("takt_settings_content_scroll", draft.section as u8))
-        .auto_shrink([false, false])
-        .show(&mut body_ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 12.0;
-            let ctx = ui.ctx().clone();
-            match draft.section {
-                SettingsSection::Connection => show_connection_section(ui, draft, &ctx),
-                SettingsSection::Terminal => show_terminal_section(ui, draft),
-                SettingsSection::Grid => show_grid_section(ui, draft),
-                SettingsSection::Transfer => show_transfer_section(ui, draft, firmware_lock, &ctx),
-                SettingsSection::Shortcuts => show_shortcuts_section(ui),
-            }
-        });
-
-    let mut ftr_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(footer_rect.shrink2(Vec2::new(16.0, 0.0)))
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    let modified = draft.is_modified(saved_config);
-    let ((reset_defaults, discard), save_clicked) = egui::Sides::new().shrink_left().show(
-        &mut ftr_ui,
-        |ui| {
-            let reset = ghost_btn(ui, "恢复默认", TEXT_MUTED, [72.0, 26.0])
-                .on_hover_text("将当前草稿重置为默认配置")
-                .clicked();
-            let discard = modified
-                && ghost_btn(ui, "撤销更改", TEXT_MUTED, [72.0, 26.0])
-                    .on_hover_text("恢复当前已保存的配置")
-                    .clicked();
-            if let Some(err) = &draft.error {
-                ui.add(
-                    egui::Label::new(RichText::new(err).color(COLOR_ERROR).size(11.5)).truncate(),
-                )
-                .on_hover_text(err);
-            }
-            (reset, discard)
-        },
-        |ui| {
-            ui.add_enabled_ui(modified, |ui| primary_btn(ui, "保存配置", [84.0, 26.0]))
-                .inner
-                .on_hover_text("保存配置 (Ctrl+Enter)")
-                .clicked()
-        },
-    );
-    if reset_defaults {
-        draft.reset_defaults();
-    } else if discard {
-        let section = draft.section;
-        *draft = ConfigDraft::from_config(saved_config);
-        draft.section = section;
-    }
-    if modified && (save_shortcut || save_clicked) {
-        match draft.build() {
-            Ok(cfg) => {
-                draft.error = None;
-                outcome = SettingsOutcome::Save(Box::new(cfg));
+    pub fn update_and_save(cx: &mut App, mutate: impl FnOnce(&mut AppConfig)) {
+        let mut next = cx.global::<Self>().config.clone();
+        mutate(&mut next);
+        match save(Path::new(CONFIG_FILE_NAME), &next) {
+            Ok(()) => {
+                let state = cx.global_mut::<Self>();
+                state.config = next;
+                state.last_error = None;
+                state.revision = state.revision.wrapping_add(1);
             }
             Err(err) => {
-                draft.section = SettingsSection::Connection;
-                draft.error = Some(err);
+                let state = cx.global_mut::<Self>();
+                state.last_error = Some(err);
+                state.revision = state.revision.wrapping_add(1);
             }
         }
     }
-
-    outcome
 }
 
-fn paint_settings_terminal(painter: &egui::Painter, center: Pos2, color: Color32) {
-    paint_terminal_badge(painter, center, 14.0, color);
+pub enum SettingsUiAction {
+    Close,
+    PickIdentityFile,
+    PickLoginScript,
+    PickDownloadDir,
+    PickBatchFirmware,
 }
 
-fn nav_item(
-    ui: &mut egui::Ui,
-    label: &str,
-    active: bool,
-    paint_icon: impl FnOnce(&egui::Painter, Pos2, Color32),
-) -> egui::Response {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let hovered = resp.hovered();
+pub fn render_settings_view<F>(on_action: F, cx: &App) -> impl IntoElement
+where
+    F: Fn(SettingsUiAction, &mut Window, &mut App) + Clone + 'static,
+{
+    let theme = cx.theme();
+    let on_close = on_action.clone();
+    let on_key = on_action.clone();
+    let on_script = on_action.clone();
+    let on_dl = on_action.clone();
+    let on_fw = on_action;
 
-    if active {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(5), BG_HOVER);
-        let bar = Rect::from_min_max(
-            Pos2::new(rect.min.x, rect.min.y + 6.0),
-            Pos2::new(rect.min.x + 2.5, rect.max.y - 6.0),
-        );
-        ui.painter()
-            .rect_filled(bar, CornerRadius::same(1), COLOR_CYAN);
-    } else if hovered {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(5),
-            Color32::from_rgb(0x1D, 0x21, 0x29),
-        );
-    }
-
-    let icon_col = if active {
-        COLOR_CYAN
-    } else if hovered {
-        TEXT_PRIMARY
-    } else {
-        TEXT_MUTED
-    };
-    let text_col = if active || hovered {
-        TEXT_PRIMARY
-    } else {
-        TEXT_MUTED
-    };
-    paint_icon(
-        ui.painter(),
-        Pos2::new(rect.min.x + 18.0, rect.center().y),
-        icon_col,
-    );
-    ui.painter().text(
-        Pos2::new(rect.min.x + 34.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(12.5),
-        text_col,
-    );
-    resp
-}
-
-fn show_connection_section(ui: &mut egui::Ui, draft: &mut ConfigDraft, ctx: &egui::Context) {
-    section_title(ui, "默认连接参数");
-    text_row(
-        ui,
-        "网段前缀",
-        "ip_prefix",
-        &mut draft.ip_prefix,
-        "192.168.10.",
-    );
-    text_row(ui, "默认端口", "port", &mut draft.port_text, "22");
-    if draft
-        .port_text
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|v| *v > 0)
-        .is_none()
-    {
-        field_error(ui, "端口范围为 1–65535");
-    }
-    text_row(
-        ui,
-        "重连间隔(秒)",
-        "interval",
-        &mut draft.interval_text,
-        "3",
-    );
-    if draft
-        .interval_text
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|v| *v > 0)
-        .is_none()
-    {
-        field_error(ui, "重连间隔必须为正整数");
-    }
-    text_row(ui, "默认用户名", "username", &mut draft.username, "root");
-    password_row(ui, &mut draft.password, &mut draft.show_password);
-
-    hairline_h(ui);
-    section_title(ui, "认证与自动化");
-    if path_row(
-        ui,
-        "SSH 私钥",
-        "identity_file",
-        &mut draft.identity_file,
-        "可选私钥路径 (id_ed25519)",
-    ) {
-        draft.spawn_file_picker(PickerTarget::IdentityFile, ctx.clone());
-    }
-    if path_row(
-        ui,
-        "登录脚本",
-        "login_script",
-        &mut draft.login_script,
-        "scripts/login_sudo.lua",
-    ) {
-        draft.spawn_file_picker(PickerTarget::LoginScript, ctx.clone());
-    }
-    toggle_switch(
-        ui,
-        &mut draft.auto_reconnect,
-        "断线后自动重连",
-        COLOR_ONLINE,
-    );
-}
-
-fn show_terminal_section(ui: &mut egui::Ui, draft: &mut ConfigDraft) {
-    section_title(ui, "字体与排版");
-    slider_row_f32(ui, "基础字号", &mut draft.font_size, 10.0..=24.0, 0.5, "px");
-    slider_row_f32(
-        ui,
-        "行高比例",
-        &mut draft.line_height,
-        1.05..=1.60,
-        0.05,
-        "x",
-    );
-
-    field_row(ui, "光标样式", |ui| {
-        cursor_style_segmented(ui, &mut draft.cursor_style);
-    });
-
-    hairline_h(ui);
-    section_title(ui, "鼠标与剪贴板交互");
-    toggle_switch(
-        ui,
-        &mut draft.copy_on_select,
-        "划选松手自动复制",
-        COLOR_ONLINE,
-    );
-    toggle_switch(
-        ui,
-        &mut draft.right_click_paste,
-        "右键单击粘贴（关闭后显示右键菜单）",
-        COLOR_ONLINE,
-    );
-}
-
-fn show_grid_section(ui: &mut egui::Ui, draft: &mut ConfigDraft) {
-    section_title(ui, "网格布局与性能");
-    slider_row_f32(ui, "窗格间距", &mut draft.grid_gap_px, 1.0..=6.0, 1.0, "px");
-    slider_row_f32(
-        ui,
-        "多格字号缩减",
-        &mut draft.grid_compact_font_delta,
-        0.0..=3.0,
-        0.2,
-        "px",
-    );
-    slider_row_u64(ui, "平铺刷新率", &mut draft.grid_refresh_hz, 15..=60, "Hz");
-
-    hairline_h(ui);
-    section_title(ui, "交互选项");
-    toggle_switch(
-        ui,
-        &mut draft.grid_show_add_slot,
-        "末尾空槽显示「+ 新建会话」入口",
-        COLOR_CYAN,
-    );
-}
-
-fn show_transfer_section(
-    ui: &mut egui::Ui,
-    draft: &mut ConfigDraft,
-    firmware_lock: Option<&FirmwareLockInfo>,
-    ctx: &egui::Context,
-) {
-    section_title(ui, "ZModem 静默传输");
-    if path_row(
-        ui,
-        "sz 下载目录",
-        "sz_dir",
-        &mut draft.sz_download_dir,
-        "workspace/downloads",
-    ) {
-        draft.spawn_dir_picker(ctx.clone());
-    }
-    if path_row(
-        ui,
-        "批次锁包固件",
-        "batch_fw",
-        &mut draft.batch_firmware,
-        "选择固件文件...",
-    ) {
-        draft.spawn_file_picker(PickerTarget::BatchFirmware, ctx.clone());
-    }
-    toggle_switch(
-        ui,
-        &mut draft.batch_lock_enabled,
-        "开启批次锁包（rz 静默直传）",
-        COLOR_CYAN,
-    );
-    if let Some(lock) = firmware_lock {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("当前校验").color(TEXT_MUTED).size(12.0));
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!("{} · {}", lock.filename, lock.short_sha256))
-                        .monospace()
-                        .color(COLOR_CYAN)
-                        .size(11.5),
-                )
-                .truncate(),
-            )
-            .on_hover_text(format!("{} · {}", lock.filename, lock.short_sha256));
-        });
-    }
-}
-
-fn show_shortcuts_section(ui: &mut egui::Ui) {
-    section_title(ui, "全局与视图快捷键");
-    let items: [(&str, &str); 14] = [
-        ("Alt+G / Ctrl+Shift+G", "切换单标签 / 网格平铺视图"),
-        ("Ctrl+,", "打开 / 关闭设置界面"),
-        ("Ctrl+Shift+L", "聚焦顶栏快速连接地址栏"),
-        ("Ctrl+K", "聚焦右侧快捷命令搜索"),
-        ("Ctrl+Shift+F", "终端回滚缓冲区搜索"),
-        ("Ctrl+T", "新建标签页"),
-        ("Ctrl+W", "关闭当前标签页"),
-        ("Ctrl+Tab / Ctrl+Shift+Tab", "顺序 / 逆序切换标签页"),
-        ("Ctrl+1 .. Ctrl+9", "直接跳转至第 1~9 个标签/窗格"),
-        ("Ctrl++ / Ctrl+- / Ctrl+0", "放大 / 缩小 / 重置终端字体"),
-        ("Ctrl+Shift+C", "复制终端选区"),
-        ("F11", "全屏极简模式（兼容多机监控墙）"),
-        ("双击网格顶条", "放大单显该窗格（切回单标签）"),
-        ("按住 Shift + 鼠标", "TUI 鼠标模式下临时划选复制/粘贴"),
-    ];
-    for (keys, desc) in items {
-        if ui.available_width() < 420.0 {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(
-                    RichText::new(keys)
-                        .color(TEXT_PRIMARY)
-                        .monospace()
-                        .size(11.5),
-                );
-                ui.label(RichText::new(desc).color(TEXT_MUTED).size(12.0));
-            });
-        } else {
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    Vec2::new(190.0, 24.0),
-                    egui::Label::new(
-                        RichText::new(keys)
-                            .color(TEXT_PRIMARY)
-                            .monospace()
-                            .size(11.5),
+    let connection_page = SettingPage::new("连接")
+        .default_open(true)
+        .group(
+            SettingGroup::new()
+                .title("默认目标与凭据")
+                .item(SettingItem::new(
+                    "网段短码前缀",
+                    SettingField::input(
+                        |cx: &App| {
+                            cx.global::<GlobalConfigState>()
+                                .config
+                                .connection
+                                .ip_prefix
+                                .clone()
+                                .into()
+                        },
+                        |val: SharedString, cx: &mut App| {
+                            GlobalConfigState::update_and_save(cx, |cfg| {
+                                cfg.connection.ip_prefix = val.to_string();
+                            });
+                        },
                     ),
-                );
-                ui.label(RichText::new(desc).color(TEXT_MUTED).size(12.0));
-            });
-        }
-    }
-}
-
-fn section_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(RichText::new(title).color(SECTION_TEXT).size(11.0).strong());
-}
-
-fn field_error(ui: &mut egui::Ui, message: &str) {
-    ui.label(RichText::new(message).color(COLOR_ERROR).size(11.0));
-}
-
-fn field_row<R>(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    FormRow::new(label)
-        .align_right()
-        .stack_below(350.0)
-        .show(ui, body)
-}
-
-fn cursor_style_segmented(ui: &mut egui::Ui, style: &mut CursorStyle) {
-    Frame::NONE
-        .fill(BG_BAR)
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(2))
-        .show(ui, |ui| {
-            let item_width = ((ui.available_width() - 4.0) / 3.0).clamp(0.0, 62.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (lbl, val) in [
-                    ("方块", CursorStyle::Block),
-                    ("竖线", CursorStyle::Bar),
-                    ("下划线", CursorStyle::Underline),
-                ] {
-                    let active = *style == val;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(item_width, 24.0), Sense::click());
-                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    if active {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(3), BG_HOVER);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(3),
-                            Color32::from_rgba_unmultiplied(0x23, 0x28, 0x30, 120),
-                        );
-                    }
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        lbl,
-                        egui::FontId::proportional(11.5),
-                        if active { TEXT_PRIMARY } else { TEXT_MUTED },
-                    );
-                    if resp.clicked() {
-                        *style = val;
-                    }
-                }
-            });
-        });
-}
-
-fn slider_row_f32(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    step: f64,
-    suffix: &str,
-) {
-    field_row(ui, label, |ui| {
-        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(0.0, 180.0);
-        ui.add(Slider::new(value, range).step_by(step).show_value(false));
-        ui.label(
-            RichText::new(format!("{value:.2}{suffix}"))
-                .color(TEXT_PRIMARY)
-                .monospace()
-                .size(11.5),
-        );
-    });
-}
-
-fn slider_row_u64(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut u64,
-    range: std::ops::RangeInclusive<u64>,
-    suffix: &str,
-) {
-    field_row(ui, label, |ui| {
-        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(0.0, 180.0);
-        ui.add(Slider::new(value, range).show_value(false));
-        ui.label(
-            RichText::new(format!("{value}{suffix}"))
-                .color(TEXT_PRIMARY)
-                .monospace()
-                .size(11.5),
-        );
-    });
-}
-
-fn settings_field(
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    value: &mut String,
-    hint: &str,
-    password: bool,
-) -> egui::Response {
-    let id = Id::new(("takt_cfg_input", id_salt));
-    TextField::new(id, value)
-        .width(field_width(ui))
-        .hint(hint)
-        .password(password)
-        .hint_size(12.0)
-        .hint_color(SECTION_TEXT)
-        .show(ui)
-}
-
-fn text_row(ui: &mut egui::Ui, label: &str, id_salt: &str, value: &mut String, hint: &str) {
-    field_row(ui, label, |ui| {
-        settings_field(ui, id_salt, value, hint, false);
-    });
-}
-
-fn password_row(ui: &mut egui::Ui, value: &mut String, show: &mut bool) {
-    field_row(ui, "默认密码", |ui| {
-        settings_field(ui, "password", value, "SSH 密码", !*show);
-        let tip = if *show {
-            "隐藏密码"
-        } else {
-            "显示密码"
-        };
-        if icon_btn(
-            ui,
-            Vec2::new(28.0, 26.0),
-            *show,
-            TEXT_MUTED,
-            COLOR_CYAN,
-            |p, c, col| paint_eye(p, c, col, *show),
+                ))
+                .item(SettingItem::new(
+                    "默认端口",
+                    SettingField::number_input(
+                        NumberFieldOptions {
+                            min: 1.0,
+                            max: 65535.0,
+                            step: 1.0,
+                        },
+                        |cx: &App| {
+                            f64::from(
+                                cx.global::<GlobalConfigState>()
+                                    .config
+                                    .connection
+                                    .default_port,
+                            )
+                        },
+                        |val: f64, cx: &mut App| {
+                            let port = val.round().clamp(1.0, 65535.0) as u16;
+                            GlobalConfigState::update_and_save(cx, |cfg| {
+                                cfg.connection.default_port = port;
+                            });
+                        },
+                    ),
+                ))
+                .item(SettingItem::new(
+                    "用户名",
+                    SettingField::input(
+                        |cx: &App| {
+                            cx.global::<GlobalConfigState>()
+                                .config
+                                .connection
+                                .username
+                                .clone()
+                                .into()
+                        },
+                        |val: SharedString, cx: &mut App| {
+                            GlobalConfigState::update_and_save(cx, |cfg| {
+                                cfg.connection.username = val.to_string();
+                            });
+                        },
+                    ),
+                ))
+                .item(SettingItem::new(
+                    "密码",
+                    SettingField::input(
+                        |cx: &App| {
+                            cx.global::<GlobalConfigState>()
+                                .config
+                                .connection
+                                .password
+                                .clone()
+                                .into()
+                        },
+                        |val: SharedString, cx: &mut App| {
+                            GlobalConfigState::update_and_save(cx, |cfg| {
+                                cfg.connection.password = val.to_string();
+                            });
+                        },
+                    ),
+                ))
+                .item(SettingItem::new(
+                    "私钥文件",
+                    SettingField::render(move |_, _, cx| {
+                        let current = cx
+                            .global::<GlobalConfigState>()
+                            .config
+                            .connection
+                            .identity_file
+                            .clone();
+                        let on_pick = on_key.clone();
+                        path_picker_row("set-pick-key", current, cx, move |w, cx| {
+                            on_pick(SettingsUiAction::PickIdentityFile, w, cx);
+                        })
+                    }),
+                ))
+                .item(SettingItem::new(
+                    "登录脚本",
+                    SettingField::render(move |_, _, cx| {
+                        let current = cx
+                            .global::<GlobalConfigState>()
+                            .config
+                            .connection
+                            .login_script
+                            .clone();
+                        let on_pick = on_script.clone();
+                        path_picker_row("set-pick-script", current, cx, move |w, cx| {
+                            on_pick(SettingsUiAction::PickLoginScript, w, cx);
+                        })
+                    }),
+                )),
         )
-        .on_hover_text(tip)
-        .clicked()
-        {
-            *show = !*show;
-        }
-    });
+        .group(
+            SettingGroup::new()
+                .title("断线重连")
+                .item(SettingItem::new(
+                    "自动重连",
+                    SettingField::switch(
+                        |cx: &App| {
+                            cx.global::<GlobalConfigState>()
+                                .config
+                                .connection
+                                .auto_reconnect
+                        },
+                        |val: bool, cx: &mut App| {
+                            GlobalConfigState::update_and_save(cx, |cfg| {
+                                cfg.connection.auto_reconnect = val;
+                            });
+                        },
+                    ),
+                ))
+                .item(SettingItem::new(
+                    "重连间隔 (秒)",
+                    SettingField::number_input(
+                        NumberFieldOptions {
+                            min: 1.0,
+                            max: 60.0,
+                            step: 1.0,
+                        },
+                        |cx: &App| {
+                            cx.global::<GlobalConfigState>()
+                                .config
+                                .connection
+                                .reconnect_interval_secs as f64
+                        },
+                        |val: f64, cx: &mut App| {
+                            let secs = val.round().clamp(1.0, 60.0) as u64;
+                            GlobalConfigState::update_and_save(cx, |cfg| {
+                                cfg.connection.reconnect_interval_secs = secs;
+                            });
+                        },
+                    ),
+                )),
+        );
+
+    let terminal_page = SettingPage::new("终端").group(
+        SettingGroup::new()
+            .title("显示与交互")
+            .item(SettingItem::new(
+                "字体大小",
+                SettingField::number_input(
+                    NumberFieldOptions {
+                        min: 10.0,
+                        max: 24.0,
+                        step: 0.5,
+                    },
+                    |cx: &App| {
+                        f64::from(cx.global::<GlobalConfigState>().config.terminal.font_size)
+                    },
+                    |val: f64, cx: &mut App| {
+                        let sz = (val as f32).clamp(10.0, 24.0);
+                        GlobalConfigState::update_and_save(cx, |cfg| {
+                            cfg.terminal.font_size = sz;
+                        });
+                    },
+                ),
+            ))
+            .item(SettingItem::new(
+                "行高倍数",
+                SettingField::number_input(
+                    NumberFieldOptions {
+                        min: 1.0,
+                        max: 1.8,
+                        step: 0.05,
+                    },
+                    |cx: &App| {
+                        f64::from(cx.global::<GlobalConfigState>().config.terminal.line_height)
+                    },
+                    |val: f64, cx: &mut App| {
+                        let lh = (val as f32).clamp(1.0, 1.8);
+                        GlobalConfigState::update_and_save(cx, |cfg| {
+                            cfg.terminal.line_height = lh;
+                        });
+                    },
+                ),
+            ))
+            .item(SettingItem::new(
+                "光标样式",
+                SettingField::dropdown(
+                    vec![
+                        ("block".into(), "块状".into()),
+                        ("bar".into(), "竖线".into()),
+                        ("underline".into(), "下划线".into()),
+                    ],
+                    |cx: &App| match cx
+                        .global::<GlobalConfigState>()
+                        .config
+                        .terminal
+                        .cursor_style
+                    {
+                        CursorStyle::Block => "block".into(),
+                        CursorStyle::Bar => "bar".into(),
+                        CursorStyle::Underline => "underline".into(),
+                    },
+                    |val: SharedString, cx: &mut App| {
+                        let style = match val.as_ref() {
+                            "bar" => CursorStyle::Bar,
+                            "underline" => CursorStyle::Underline,
+                            _ => CursorStyle::Block,
+                        };
+                        GlobalConfigState::update_and_save(cx, |cfg| {
+                            cfg.terminal.cursor_style = style;
+                        });
+                    },
+                ),
+            ))
+            .item(SettingItem::new(
+                "划选自动复制",
+                SettingField::switch(
+                    |cx: &App| {
+                        cx.global::<GlobalConfigState>()
+                            .config
+                            .terminal
+                            .copy_on_select
+                    },
+                    |val: bool, cx: &mut App| {
+                        GlobalConfigState::update_and_save(cx, |cfg| {
+                            cfg.terminal.copy_on_select = val;
+                        });
+                    },
+                ),
+            ))
+            .item(SettingItem::new(
+                "右键直接粘贴",
+                SettingField::switch(
+                    |cx: &App| {
+                        cx.global::<GlobalConfigState>()
+                            .config
+                            .terminal
+                            .right_click_paste
+                    },
+                    |val: bool, cx: &mut App| {
+                        GlobalConfigState::update_and_save(cx, |cfg| {
+                            cfg.terminal.right_click_paste = val;
+                        });
+                    },
+                ),
+            )),
+    );
+
+    let grid_page = SettingPage::new("平铺").group(
+        SettingGroup::new()
+            .title("网格参数")
+            .item(SettingItem::new(
+                "窗格间距 (px)",
+                SettingField::number_input(
+                    NumberFieldOptions {
+                        min: 1.0,
+                        max: 6.0,
+                        step: 1.0,
+                    },
+                    |cx: &App| f64::from(cx.global::<GlobalConfigState>().config.grid.gap_px),
+                    |val: f64, cx: &mut App| {
+                        let gap = (val as f32).clamp(1.0, 6.0);
+                        GlobalConfigState::update_and_save(cx, |cfg| {
+                            cfg.grid.gap_px = gap;
+                        });
+                    },
+                ),
+            ))
+            .item(SettingItem::new(
+                "平铺字号缩减",
+                SettingField::number_input(
+                    NumberFieldOptions {
+                        min: 0.0,
+                        max: 6.0,
+                        step: 0.5,
+                    },
+                    |cx: &App| {
+                        f64::from(
+                            cx.global::<GlobalConfigState>()
+                                .config
+                                .grid
+                                .compact_font_delta,
+                        )
+                    },
+                    |val: f64, cx: &mut App| {
+                        let delta = (val as f32).clamp(0.0, 6.0);
+                        GlobalConfigState::update_and_save(cx, |cfg| {
+                            cfg.grid.compact_font_delta = delta;
+                        });
+                    },
+                ),
+            ))
+            .item(SettingItem::new(
+                "平铺刷新率 (Hz)",
+                SettingField::number_input(
+                    NumberFieldOptions {
+                        min: 10.0,
+                        max: 60.0,
+                        step: 5.0,
+                    },
+                    |cx: &App| cx.global::<GlobalConfigState>().config.grid.refresh_hz as f64,
+                    |val: f64, cx: &mut App| {
+                        let hz = val.round().clamp(10.0, 60.0) as u64;
+                        GlobalConfigState::update_and_save(cx, |cfg| {
+                            cfg.grid.refresh_hz = hz;
+                        });
+                    },
+                ),
+            ))
+            .item(SettingItem::new(
+                "显示空槽新建入口",
+                SettingField::switch(
+                    |cx: &App| cx.global::<GlobalConfigState>().config.grid.show_add_slot,
+                    |val: bool, cx: &mut App| {
+                        GlobalConfigState::update_and_save(cx, |cfg| {
+                            cfg.grid.show_add_slot = val;
+                        });
+                    },
+                ),
+            )),
+    );
+
+    let transfer_page = SettingPage::new("传输").group(
+        SettingGroup::new()
+            .title("ZModem 与批次锁定")
+            .item(SettingItem::new(
+                "sz 下载目录",
+                SettingField::render(move |_, _, cx| {
+                    let current = cx
+                        .global::<GlobalConfigState>()
+                        .config
+                        .transfer
+                        .sz_download_dir
+                        .clone();
+                    let on_pick = on_dl.clone();
+                    path_picker_row("set-pick-dl", current, cx, move |w, cx| {
+                        on_pick(SettingsUiAction::PickDownloadDir, w, cx);
+                    })
+                }),
+            ))
+            .item(SettingItem::new(
+                "批次锁定开关",
+                SettingField::switch(
+                    |cx: &App| {
+                        cx.global::<GlobalConfigState>()
+                            .config
+                            .transfer
+                            .batch_lock_enabled
+                    },
+                    |val: bool, cx: &mut App| {
+                        GlobalConfigState::update_and_save(cx, |cfg| {
+                            cfg.transfer.batch_lock_enabled = val;
+                        });
+                    },
+                ),
+            ))
+            .item(SettingItem::new(
+                "批次锁定文件",
+                SettingField::render(move |_, _, cx| {
+                    let current = cx
+                        .global::<GlobalConfigState>()
+                        .config
+                        .transfer
+                        .batch_firmware
+                        .clone();
+                    let on_pick = on_fw.clone();
+                    path_picker_row("set-pick-fw", current, cx, move |w, cx| {
+                        on_pick(SettingsUiAction::PickBatchFirmware, w, cx);
+                    })
+                }),
+            )),
+    );
+
+    let shortcuts_page = SettingPage::new("快捷键").group(
+        SettingGroup::new()
+            .title("常用快捷键")
+            .item(shortcut_item("命令搜索", "ctrl-k"))
+            .item(shortcut_item("终端搜索", "ctrl-f"))
+            .item(shortcut_item("复制选区", "ctrl-shift-c"))
+            .item(shortcut_item("粘贴剪贴板", "ctrl-shift-v"))
+            .item(shortcut_item("新建标签", "ctrl-t"))
+            .item(shortcut_item("关闭标签", "ctrl-w"))
+            .item(shortcut_item("极简模式", "f11"))
+            .item(shortcut_item("平铺视图", "alt-g"))
+            .item(shortcut_item("Lua 日志", "ctrl-shift-l"))
+            .item(shortcut_item("打开/关闭设置", "ctrl-,")),
+    );
+
+    v_flex()
+        .size_full()
+        .bg(theme.background)
+        .child(
+            h_flex()
+                .w_full()
+                .px(px(20.0))
+                .py(px(12.0))
+                .items_center()
+                .justify_between()
+                .bg(theme.secondary)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("设置"),
+                )
+                .child(
+                    Button::new("settings-close")
+                        .ghost()
+                        .small()
+                        .icon(LucideIcon::X)
+                        .on_click(move |_, window, cx| {
+                            on_close(SettingsUiAction::Close, window, cx);
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(Settings::new("takt-settings").pages(vec![
+                    connection_page,
+                    terminal_page,
+                    grid_page,
+                    transfer_page,
+                    shortcuts_page,
+                ])),
+        )
 }
 
-fn path_row(ui: &mut egui::Ui, label: &str, id_salt: &str, value: &mut String, hint: &str) -> bool {
-    let mut browse = false;
-    field_row(ui, label, |ui| {
-        settings_field(ui, id_salt, value, hint, false);
-        if icon_btn(
-            ui,
-            Vec2::new(28.0, 26.0),
-            false,
-            TEXT_MUTED,
-            COLOR_CYAN,
-            paint_folder,
+fn shortcut_item(name: &'static str, keystroke_str: &'static str) -> SettingItem {
+    SettingItem::new(
+        name,
+        SettingField::render(move |_, _, _| match Keystroke::parse(keystroke_str) {
+            Ok(ks) => Kbd::new(ks).into_any_element(),
+            Err(_) => div().text_xs().child(keystroke_str).into_any_element(),
+        }),
+    )
+}
+
+fn path_picker_row(
+    id: &'static str,
+    current: String,
+    cx: &App,
+    on_pick: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_empty = current.trim().is_empty();
+    let display = if is_empty {
+        "未设置".to_string()
+    } else {
+        current
+    };
+    let text_color = if is_empty {
+        theme.muted_foreground
+    } else {
+        theme.foreground
+    };
+    h_flex()
+        .gap(px(8.0))
+        .items_center()
+        .max_w(px(300.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(text_color)
+                .truncate()
+                .child(display),
         )
-        .on_hover_text("浏览...")
-        .clicked()
-        {
-            browse = true;
-        }
-    });
-    browse
+        .child(
+            Button::new(id)
+                .outline()
+                .small()
+                .icon(LucideIcon::FolderOpen)
+                .on_click(move |_, window, cx| {
+                    on_pick(window, cx);
+                }),
+        )
+        .into_any_element()
 }

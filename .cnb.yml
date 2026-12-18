@@ -19,8 +19,37 @@
     script: cargo clippy --all-targets -- -D warnings
   - name: 单元测试 (cargo test)
     script: cargo test
-  - name: Windows 目标编译校验
-    script: cargo check --target x86_64-pc-windows-gnu
+  - name: Windows MSVC 目标校验
+    script: cargo xwin check --target x86_64-pc-windows-msvc
+
+.build_release_stage: &build_release_stage
+  name: 构建 Windows Release
+  script: |
+    VER="${CNB_BRANCH#v}"
+    EXE_NAME="takt-${CNB_BRANCH}-windows-x86_64.exe"
+    TAKT_VERSION="${VER}" cargo xwin build --release --target x86_64-pc-windows-msvc
+    mkdir -p dist
+    cp target/x86_64-pc-windows-msvc/release/takt.exe "dist/${EXE_NAME}"
+    (cd dist && sha256sum "${EXE_NAME}" > "${EXE_NAME}.sha256")
+    PREV_TAG=$(git describe --tags --abbrev=0 "${CNB_BRANCH}^" 2>/dev/null || true)
+    {
+      echo "## Takt ${CNB_BRANCH}"
+      echo ""
+      if [ -n "$PREV_TAG" ]; then
+        echo "### 变更记录 (${PREV_TAG}..${CNB_BRANCH})"
+        git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)"
+      else
+        echo "### 变更记录"
+        git log --pretty=format:"- %s (%h)" -n 20
+      fi
+      echo ""
+      echo ""
+      echo "### 校验和 (SHA-256)"
+      echo '```'
+      cat "dist/${EXE_NAME}.sha256"
+      echo '```'
+    } > dist/CHANGELOG.md
+    ls -lh dist/
 
 main:
   push:
@@ -30,6 +59,31 @@ main:
   pull_request:
     - <<: *rust_env
       stages: *ci_stages
+
+"v*-*":
+  tag_push:
+    - <<: *rust_env
+      stages:
+        - name: 代码格式检查 (cargo fmt)
+          script: cargo fmt --check
+        - name: 静态检查 (cargo clippy)
+          script: cargo clippy --all-targets -- -D warnings
+        - name: 单元测试 (cargo test)
+          script: cargo test
+        - <<: *build_release_stage
+        - name: 创建 Pre-release
+          type: git:release
+          options:
+            title: $CNB_BRANCH
+            descriptionFromFile: dist/CHANGELOG.md
+            preRelease: true
+            latest: false
+        - name: 上传 Release 产物
+          image: cnbcool/attachments:latest
+          settings:
+            attachments:
+              - "dist/takt-*-windows-x86_64.exe"
+              - "dist/takt-*-windows-x86_64.exe.sha256"
 
 $:
   tag_push:
@@ -41,33 +95,7 @@ $:
           script: cargo clippy --all-targets -- -D warnings
         - name: 单元测试 (cargo test)
           script: cargo test
-        - name: 构建 Windows Release
-          script: |
-            VER="${CNB_BRANCH#v}"
-            EXE_NAME="takt-${CNB_BRANCH}-windows-x86_64.exe"
-            TAKT_VERSION="${VER}" cargo build --release --target x86_64-pc-windows-gnu
-            mkdir -p dist
-            cp target/x86_64-pc-windows-gnu/release/takt.exe "dist/${EXE_NAME}"
-            (cd dist && sha256sum "${EXE_NAME}" > "${EXE_NAME}.sha256")
-            PREV_TAG=$(git describe --tags --abbrev=0 "${CNB_BRANCH}^" 2>/dev/null || true)
-            {
-              echo "## Takt ${CNB_BRANCH}"
-              echo ""
-              if [ -n "$PREV_TAG" ]; then
-                echo "### 变更记录 (${PREV_TAG}..${CNB_BRANCH})"
-                git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)"
-              else
-                echo "### 变更记录"
-                git log --pretty=format:"- %s (%h)" -n 20
-              fi
-              echo ""
-              echo ""
-              echo "### 校验和 (SHA-256)"
-              echo '```'
-              cat "dist/${EXE_NAME}.sha256"
-              echo '```'
-            } > dist/CHANGELOG.md
-            ls -lh dist/
+        - <<: *build_release_stage
         - name: 创建 Release
           type: git:release
           options:
@@ -78,5 +106,5 @@ $:
           image: cnbcool/attachments:latest
           settings:
             attachments:
-              - dist/takt-${CNB_BRANCH}-windows-x86_64.exe
-              - dist/takt-${CNB_BRANCH}-windows-x86_64.exe.sha256
+              - "dist/takt-*-windows-x86_64.exe"
+              - "dist/takt-*-windows-x86_64.exe.sha256"

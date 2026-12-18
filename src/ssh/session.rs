@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi;
-use eframe::egui;
 use russh::ChannelMsg;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -16,7 +15,7 @@ use super::transport::{
     reply_exec_error, resize_term, sniff_and_feed, spawn_exec_command,
 };
 pub use super::transport::{
-    ExecResult, SessionBridge, SharedTerm, TermEventProxy, TermSize, lock_term,
+    ExecResult, RepaintSignal, SessionBridge, SharedTerm, TermEventProxy, TermSize, lock_term,
 };
 use crate::config::TransferConfig;
 use crate::echo_buffer::{CancelSignal, EchoBuffer};
@@ -103,7 +102,7 @@ pub struct SshSessionHandle {
 impl SshSessionHandle {
     pub fn spawn(
         runtime: &tokio::runtime::Handle,
-        ctx: egui::Context,
+        repaint: RepaintSignal,
         cols: u16,
         rows: u16,
         transfer_cfg: TransferConfig,
@@ -135,7 +134,7 @@ impl SshSessionHandle {
             worker_term,
             worker_generation,
             worker_echo,
-            ctx,
+            repaint,
             transfer_cfg,
         ));
 
@@ -262,12 +261,12 @@ async fn session_worker(
     term: SharedTerm,
     term_generation: Arc<AtomicU64>,
     echo: Arc<EchoBuffer>,
-    ctx: egui::Context,
+    repaint: RepaintSignal,
     transfer_cfg: TransferConfig,
 ) {
     let mut w = WorkerCtx {
         snapshot_tx,
-        throttle: RepaintThrottle::new(ctx),
+        throttle: RepaintThrottle::new(repaint),
         term,
         term_generation,
         echo,

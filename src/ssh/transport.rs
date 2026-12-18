@@ -1,16 +1,15 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi;
-use eframe::egui;
 use russh::client;
 use russh::{Channel, ChannelMsg};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::session::{ConnectParams, SessionSnapshot, SessionState, UiCmd};
 use crate::config::TransferConfig;
@@ -238,7 +237,7 @@ pub fn set_repaint_interval_ms(ms: u64) {
     REPAINT_INTERVAL_MS.store(ms.clamp(16, 100), Ordering::Relaxed);
 }
 
-fn current_repaint_interval() -> Duration {
+pub fn current_repaint_interval() -> Duration {
     Duration::from_millis(REPAINT_INTERVAL_MS.load(Ordering::Relaxed))
 }
 
@@ -302,48 +301,44 @@ pub(crate) fn resize_term(
     guard.resize(size);
 }
 
+#[derive(Clone, Default)]
+pub struct RepaintSignal {
+    notify: Arc<Notify>,
+}
+
+impl RepaintSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn request_repaint(&self) {
+        self.notify.notify_one();
+    }
+
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
 pub(crate) struct RepaintThrottle {
-    ctx: egui::Context,
-    last_repaint: Option<Instant>,
-    scheduled: bool,
+    signal: RepaintSignal,
 }
 
 impl RepaintThrottle {
-    pub fn new(ctx: egui::Context) -> Self {
-        Self {
-            ctx,
-            last_repaint: None,
-            scheduled: false,
-        }
+    pub fn new(signal: RepaintSignal) -> Self {
+        Self { signal }
     }
 
     pub fn notify(&mut self) {
-        let now = Instant::now();
-        let min_interval = current_repaint_interval();
-        match self.last_repaint {
-            Some(last) if now.duration_since(last) < min_interval => {
-                if !self.scheduled {
-                    self.scheduled = true;
-                    self.ctx
-                        .request_repaint_after(min_interval - now.duration_since(last));
-                }
-            }
-            _ => {
-                self.last_repaint = Some(now);
-                self.scheduled = false;
-                self.ctx.request_repaint();
-            }
-        }
+        self.signal.request_repaint();
     }
 
     pub fn force(&mut self) {
-        self.last_repaint = Some(Instant::now());
-        self.scheduled = false;
-        self.ctx.request_repaint();
+        self.signal.request_repaint();
     }
 
-    pub fn ctx(&self) -> &egui::Context {
-        &self.ctx
+    pub fn signal(&self) -> &RepaintSignal {
+        &self.signal
     }
 }
 
