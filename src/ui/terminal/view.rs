@@ -73,7 +73,7 @@ impl TerminalView {
             cx.subscribe_in(
                 &search_input,
                 window,
-                |this, state, event, window, cx| match event {
+                |this, state, event, _window, cx| match event {
                     InputEvent::Change => {
                         this.search.query = state.read(cx).value().to_string();
                         recompute_matches(&this.session, &mut this.search, true);
@@ -84,9 +84,7 @@ impl TerminalView {
                         cx.notify();
                     }
                     InputEvent::Blur => {}
-                    _ => {
-                        let _ = window;
-                    }
+                    _ => {}
                 },
             );
 
@@ -294,8 +292,8 @@ impl TerminalView {
             return;
         }
 
-        // Ctrl+F opens terminal search
-        if mods.control && !mods.shift && !mods.alt && ks.key.eq_ignore_ascii_case("f") {
+        // Ctrl+Shift+F opens terminal search
+        if mods.control && mods.shift && !mods.alt && ks.key.eq_ignore_ascii_case("f") {
             self.open_search(window, cx);
             cx.stop_propagation();
             return;
@@ -471,7 +469,7 @@ impl TerminalView {
         if self.drag_selecting && event.button == MouseButton::Left {
             self.drag_selecting = false;
             if self.term_config.copy_on_select {
-                let _ = self.copy_selection(cx);
+                self.copy_selection(cx);
             }
             cx.notify();
         }
@@ -821,7 +819,7 @@ impl Render for TerminalView {
                         .icon(LucideIcon::Copy)
                         .on_click(move |_, _, cx| {
                             c1.update(cx, |v, cx| {
-                                let _ = v.copy_selection(cx);
+                                v.copy_selection(cx);
                             });
                         }),
                 )
@@ -859,12 +857,50 @@ fn is_app_shortcut(ks: &Keystroke) -> bool {
         return true;
     }
     if m.control && !m.alt && !m.platform {
-        if !m.shift && matches!(ks.key.as_str(), "k" | "l" | "," | "t" | "w" | "tab") {
+        if !m.shift && matches!(ks.key.as_str(), "k" | "," | "t" | "w" | "tab") {
             return true;
         }
-        if m.shift && matches!(ks.key.as_str(), "l" | "g") {
+        if m.shift && matches!(ks.key.as_str(), "l" | "g" | "j" | "tab") {
             return true;
         }
     }
     m.alt && !m.control && !m.platform && ks.key.eq_ignore_ascii_case("g")
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Keystroke, Modifiers};
+
+    use super::is_app_shortcut;
+
+    fn ks(key: &str, modifiers: Modifiers) -> Keystroke {
+        Keystroke {
+            modifiers,
+            key: key.to_string(),
+            key_char: None,
+        }
+    }
+
+    #[test]
+    fn terminal_ctrl_keys_stay_in_terminal() {
+        let ctrl = Modifiers::control();
+        assert!(!is_app_shortcut(&ks("l", ctrl)));
+        assert!(!is_app_shortcut(&ks("c", ctrl)));
+        assert!(!is_app_shortcut(&ks("f", ctrl)));
+    }
+
+    #[test]
+    fn app_shortcuts_bubble_out_of_terminal() {
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Modifiers::none()
+        };
+        assert!(is_app_shortcut(&ks("l", ctrl_shift)));
+        assert!(is_app_shortcut(&ks("g", ctrl_shift)));
+        assert!(is_app_shortcut(&ks("j", ctrl_shift)));
+        assert!(is_app_shortcut(&ks("tab", ctrl_shift)));
+        assert!(is_app_shortcut(&ks("g", Modifiers::alt())));
+        assert!(is_app_shortcut(&ks("f11", Modifiers::none())));
+    }
 }

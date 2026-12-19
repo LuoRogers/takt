@@ -456,15 +456,16 @@ where
     let shortcuts_page = SettingPage::new("快捷键").group(
         SettingGroup::new()
             .title("常用快捷键")
+            .item(shortcut_item("地址栏", "ctrl-shift-l"))
             .item(shortcut_item("命令搜索", "ctrl-k"))
-            .item(shortcut_item("终端搜索", "ctrl-f"))
+            .item(shortcut_item("终端搜索", "ctrl-shift-f"))
             .item(shortcut_item("复制选区", "ctrl-shift-c"))
             .item(shortcut_item("粘贴剪贴板", "ctrl-shift-v"))
             .item(shortcut_item("新建标签", "ctrl-t"))
             .item(shortcut_item("关闭标签", "ctrl-w"))
             .item(shortcut_item("极简模式", "f11"))
             .item(shortcut_item("平铺视图", "alt-g"))
-            .item(shortcut_item("Lua 日志", "ctrl-shift-l"))
+            .item(shortcut_item("Lua 日志", "ctrl-shift-j"))
             .item(shortcut_item("打开/关闭设置", "ctrl-,")),
     );
 

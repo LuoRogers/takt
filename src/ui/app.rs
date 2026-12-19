@@ -59,13 +59,14 @@ actions!(
 pub fn bind_global_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-k", FocusCmdSearch, None),
-        KeyBinding::new("ctrl-l", FocusAddressBar, None),
+        KeyBinding::new("ctrl-shift-l", FocusAddressBar, None),
         KeyBinding::new("ctrl-t", NewTab, None),
         KeyBinding::new("ctrl-w", CloseTab, None),
         KeyBinding::new("ctrl-,", ToggleSettings, None),
         KeyBinding::new("f11", ToggleZen, None),
         KeyBinding::new("alt-g", ToggleGrid, None),
-        KeyBinding::new("ctrl-shift-l", ToggleLuaLog, None),
+        KeyBinding::new("ctrl-shift-g", ToggleGrid, None),
+        KeyBinding::new("ctrl-shift-j", ToggleLuaLog, None),
     ]);
 }
 
